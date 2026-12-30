@@ -25,6 +25,16 @@ pub enum Method {
     Flow(flow::Params),
 }
 
+impl Method {
+    /// Folgt das Verfahren Kanten im Bild? Nur dann gibt es Treppen zu glätten.
+    pub fn follows_edges(&self) -> bool {
+        matches!(
+            self,
+            Self::Sketch(_) | Self::Contour(_) | Self::Centerline(_)
+        )
+    }
+}
+
 impl Default for Method {
     fn default() -> Self {
         Self::Sketch(sketch::Params::default())

@@ -113,6 +113,8 @@ pub const METHODS: [&[(usize, &str)]; 3] = [
     &[(3, "Schraffur"), (4, "Wellen"), (5, "Punkte")],
     &[(6, "Flowfield")],
 ];
+pub const SMOOTH: &str = "Linien glätten";
+pub const STRENGTH: &str = "Stärke";
 pub const OUTLINE: &str = "Umrisse";
 pub const SENSITIVITY: &str = "Empfindlichkeit";
 pub const FINENESS: &str = "Glättung";

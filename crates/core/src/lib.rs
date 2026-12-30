@@ -13,5 +13,6 @@ pub mod optimize;
 pub mod profile;
 pub mod raster;
 pub mod shape;
+pub mod smooth;
 pub mod store;
 pub mod svg;

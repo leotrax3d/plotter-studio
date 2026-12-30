@@ -6,6 +6,8 @@ use crate::method::{Cancelled, Control, Field, Method, run};
 use crate::optimize;
 use crate::profile::Profile;
 use crate::raster::{Adjust, Gray, Picture, output_size, process};
+use crate::smooth;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -101,6 +103,8 @@ pub struct ImageSource {
     pub mm_per_px: f64,
     #[serde(default)]
     pub split: Option<Split>,
+    #[serde(default)]
+    pub smooth: smooth::Settings,
 }
 
 /// Farbauszug: Jeder Bildpunkt geht an den Stift, mit dem er sich am besten mischen lässt.
@@ -151,11 +155,37 @@ impl ImageSource {
     pub fn generate(&self, ctl: &Control) -> Result<Generated, Cancelled> {
         ctl.check()?;
         let p = process(&self.picture, &self.adjust, self.split.as_ref());
-        let field = Field {
-            gray: &p.gray,
-            mm_per_px: self.mm_per_px,
+        let smoothing = self.smooth.on && self.method.follows_edges();
+        let fine = smoothing.then(|| smooth::refine(&p.gray, self.mm_per_px));
+        let fine = fine.flatten();
+        let field = match &fine {
+            Some((gray, mm_per_px)) => Field {
+                gray,
+                mm_per_px: *mm_per_px,
+            },
+            None => Field {
+                gray: &p.gray,
+                mm_per_px: self.mm_per_px,
+            },
         };
-        let lines = run(&self.method, &field, ctl)?;
+        let mut method = self.method;
+        if let (Method::Sketch(s), true) = (&mut method, smoothing) {
+            // Unterhalb eines Bildpunkts gibt es keine Einzelheiten, nur Treppen.
+            s.detail = s.detail.max(self.mm_per_px);
+        }
+        let mut lines = run(&method, &field, ctl)?;
+        if smoothing {
+            let reach = self.smooth.strength * self.mm_per_px.max(0.15);
+            let half = self.size() * 0.5;
+            lines.par_iter_mut().try_for_each(|l| {
+                ctl.check()?;
+                *l = smooth::smooth(l, reach);
+                for p in l {
+                    *p = pt(p.x.clamp(-half.x, half.x), p.y.clamp(-half.y, half.y));
+                }
+                Ok(())
+            })?;
+        }
         Ok(Generated {
             lines,
             gray: p.gray,
@@ -169,6 +199,7 @@ impl ImageSource {
             || (self.adjust, self.method, self.mm_per_px)
                 != (other.adjust, other.method, other.mm_per_px)
             || self.split != other.split
+            || self.smooth != other.smooth
     }
 }
 
@@ -187,6 +218,7 @@ impl Layer {
             method: Method::default(),
             mm_per_px,
             split: None,
+            smooth: smooth::Settings::default(),
         });
         layer
     }
@@ -669,6 +701,38 @@ mod tests {
         s.append(vec![vec![pt(50.0, 50.0), pt(60.0, 50.0)]]);
         assert!(s.placed()[0][1].dist(first[0][1]) < 1e-9);
         assert_eq!(s.placed()[1][0], pt(50.0, 50.0));
+    }
+
+    #[test]
+    fn grobes_bild_ohne_treppen() {
+        // Scheibe aus 50 Bildpunkten, 3 mm groß
+        let rgb = (0..2500).map(|i| {
+            let (x, y) = (f64::from(i % 50) - 24.5, f64::from(i / 50) - 24.5);
+            [if x.hypot(y) < 15.0 { 0 } else { 255 }; 3]
+        });
+        let picture = Picture {
+            width: 50,
+            height: 50,
+            rgb: rgb.collect(),
+        };
+        let sheet = Rect::new(0.0, 0.0, 150.0, 150.0);
+        let mut l = Layer::from_image(1, String::new(), 1, picture, sheet);
+        let image = l.image.as_mut().unwrap();
+        image.method = Method::Contour(crate::method::contour::Params {
+            levels: 1,
+            ..Default::default()
+        });
+        // Wie weit die Linie um den wahren Kreis schwankt
+        let ripple = |image: &ImageSource| {
+            let lines = image.generate(&Control::default()).unwrap().lines;
+            assert_eq!(lines.len(), 1);
+            let r = lines[0].iter().map(|p| p.len());
+            r.clone().fold(0.0, f64::max) - r.fold(f64::MAX, f64::min)
+        };
+        let smooth = ripple(image);
+        image.smooth.on = false;
+        let raw = ripple(image);
+        assert!(smooth < 1.2 && raw > 1.5 * smooth, "{raw} {smooth}");
     }
 
     #[test]

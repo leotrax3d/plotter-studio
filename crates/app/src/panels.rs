@@ -556,7 +556,7 @@ fn method(app: &mut Studio, ui: &mut Ui) {
     let mut changed = false;
     let mut underlay = app.show_image;
     if let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) {
-        let before = image.method;
+        let before = (image.method, image.smooth);
         section(ui, text::METHOD, |ui| {
             let mut kind = match image.method {
                 Method::Sketch(_) => 0,
@@ -658,9 +658,16 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
                 }
             }
+            if image.method.follows_edges() {
+                let s = &mut image.smooth;
+                check(ui, &mut s.on, text::SMOOTH);
+                if s.on {
+                    slider(ui, text::STRENGTH, &mut s.strength, 0.5..=8.0, 1, " px");
+                }
+            }
             check(ui, &mut underlay, text::SHOW_IMAGE);
         });
-        changed = image.method != before;
+        changed = (image.method, image.smooth) != before;
     }
     app.show_image = underlay;
     if changed {

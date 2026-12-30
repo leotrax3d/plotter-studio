@@ -9,8 +9,8 @@ use std::fmt::Write;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [input, output, kind] = args.as_slice() else {
-        return Err("Aufruf: render BILD AUSGABE.svg VERFAHREN".into());
+    let [input, output, kind, rest @ ..] = args.as_slice() else {
+        return Err("Aufruf: render BILD AUSGABE.svg VERFAHREN [roh]".into());
     };
     let picture = Picture::decode(&std::fs::read(input)?).map_err(|e| format!("{e:?}"))?;
     let sheet = Rect::new(0.0, 0.0, 210.0, 148.0);
@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "flow" => Method::Flow(flow::Params::default()),
         _ => Method::Sketch(sketch::Params::default()),
     };
+    source.smooth.on = !rest.contains(&"roh".to_string());
     let start = std::time::Instant::now();
     let done = source
         .generate(&Control::default())
