@@ -411,6 +411,33 @@ fn alle_verfahren_sind_exportierbar() {
     }
 }
 
+#[test]
+fn geteilte_ansicht() {
+    let mut h = with_rosette();
+    h.get_by_label(text::VIEWS[2]).click();
+    settle(&mut h);
+    let shown = |h: &Harness<'_, Studio>| h.state().visible_stages();
+    // Aktiv war „Linien“, dazu kommen Bild und Vorschau.
+    assert_eq!(shown(&h), [Stage::Lines, Stage::Image, Stage::Preview]);
+    h.get_by_label(text::TIMELINE);
+    // Klick ins rechte Feld macht es aktiv, die Felder behalten ihren Platz.
+    drag(&mut h, &[(1000.0, 200.0)]);
+    assert_eq!(h.state().stage, Stage::Preview);
+    assert_eq!(shown(&h), [Stage::Lines, Stage::Image, Stage::Preview]);
+    // Verschieben im mittleren Feld wirkt auf dieselbe Zeichnung.
+    let before = h.state().project.layers[1].placement.center;
+    drag(&mut h, &[(660.0, 430.0), (670.0, 430.0), (690.0, 430.0)]);
+    assert_eq!(h.state().stage, Stage::Image);
+    assert!(h.state().project.layers[1].placement.center.x > before.x + 5.0);
+    h.state_mut().set_pane_count(2);
+    settle(&mut h);
+    assert_eq!(shown(&h), [Stage::Lines, Stage::Image]);
+    assert_eq!(h.state().stage, Stage::Image);
+    h.get_by_label(text::VIEWS[0]).click();
+    settle(&mut h);
+    assert_eq!(shown(&h), [Stage::Image]);
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -444,6 +471,11 @@ fn bildschirmfotos() {
     shot(&mut h, "foto.png");
     h.state_mut().set_stage(Stage::Lines);
     shot(&mut h, "linien.png");
+    h.state_mut().set_pane_count(2);
+    shot(&mut h, "geteilt2.png");
+    h.state_mut().set_pane_count(3);
+    shot(&mut h, "geteilt3.png");
+    h.state_mut().set_pane_count(1);
     {
         use plotter_core::method::{Method, dots, flow, waves};
         for (m, name) in [

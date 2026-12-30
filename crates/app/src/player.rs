@@ -48,7 +48,7 @@ impl Player {
 }
 
 pub(crate) fn show(app: &mut Studio, ui: &mut Ui) {
-    if app.stage != Stage::Preview {
+    if !app.stages().any(|s| s == Stage::Preview) {
         app.player.playing = false;
         return;
     }

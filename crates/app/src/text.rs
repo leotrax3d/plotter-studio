@@ -18,6 +18,10 @@ pub const STAGES: [(Stage, &str); 5] = [
     (Stage::Preview, "Vorschau"),
     (Stage::Export, "Export"),
 ];
+pub const VIEW: &str = "Ansicht";
+pub const VIEWS: [&str; 3] = ["Eine Ansicht", "Zwei Ansichten", "Drei Ansichten"];
+pub const LINK_VIEWS: &str = "Ausschnitt koppeln";
+pub const CLOSE_VIEW: &str = "Ansicht schließen";
 pub const IMPORT: &str = "Importieren …";
 pub const PROFILE: &str = "Drucker …";
 pub const CALIBRATE: &str = "Einmessen";

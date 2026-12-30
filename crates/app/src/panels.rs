@@ -1,10 +1,10 @@
 //! Leisten rund um die Zeichenfläche.
 
-use crate::app::{Stage, Studio};
+use crate::app::{Pane, Stage, Studio};
 use crate::session::Next;
 use crate::widgets::{
     DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
-    swatch, tool, value, wide_button,
+    swatch, toggle, tool, value, wide_button,
 };
 use crate::{calibrate, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
@@ -43,8 +43,29 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
                 if ui.add(b).clicked() {
                     app.set_stage(if on { Stage::Image } else { Stage::Calibrate });
                 }
+                ui.separator();
+                ui.spacing_mut().item_spacing.x = 1.0;
+                ui.add_enabled_ui(!on, |ui| {
+                    let split = app.panes.len();
+                    if split > 1 {
+                        let r = toggle(ui, Icon::Link, text::LINK_VIEWS, app.linked);
+                        if r.on_hover_text(text::LINK_VIEWS).clicked() {
+                            app.linked = !app.linked;
+                        }
+                    }
+                    for (i, name) in text::VIEWS.into_iter().enumerate().rev() {
+                        let r = toggle(ui, Icon::Panes(i + 1), name, split == i + 1);
+                        if r.on_hover_text(name).clicked() && split != i + 1 {
+                            app.set_pane_count(i + 1);
+                        }
+                    }
+                });
             });
         });
+        if app.panes.len() > 1 && app.stage != Stage::Calibrate {
+            // Geteilt hat jedes Feld eigene Registerkarten.
+            return;
+        }
         // Arbeitsschritte mittig, unabhängig von der Breite der Knöpfe daneben
         let mut stage = app.stage;
         let size = egui::vec2(text::STAGES.len() as f32 * 92.0, 24.0);
@@ -121,6 +142,8 @@ pub fn bottom(app: &mut Studio, ui: &mut Ui) {
     panel.show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             let (pos, zoom) = app.view.status();
+            let other = |p: &Pane| p.view.status().0;
+            let pos = pos.or_else(|| app.panes.iter().find_map(other));
             let pos = pos.map_or_else(String::new, |p| text::cursor(p.x, p.y));
             ui.add_sized(
                 [130.0, 18.0],
@@ -233,7 +256,7 @@ fn layers(app: &mut Studio, ui: &mut Ui) {
     });
     if select.is_some() {
         app.selected = select;
-        if !app.stage.edits() {
+        if !app.stages().any(Stage::edits) {
             app.set_stage(Stage::Image);
         }
     }
@@ -282,13 +305,18 @@ fn layer_tools(app: &mut Studio, ui: &mut Ui) {
 
 /// Schmale Werkzeugleiste links neben der Zeichenfläche
 pub fn tools(app: &mut Studio, ui: &mut Ui) {
-    if !app.stage.edits() {
+    let edits = app.stage.edits();
+    // Geteilt bleibt die Leiste stehen, sonst springen die Felder beim Wechseln.
+    if !edits && (app.panes.len() < 2 || app.stage == Stage::Calibrate) {
         return;
     }
     let frame = bar(3).inner_margin(egui::Margin::symmetric(3, 5));
     let panel = Panel::left("tools").exact_size(34.0).resizable(false);
     panel.frame(frame).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        if !edits {
+            ui.disable();
+        }
         for (kind, name, key) in text::TOOLS {
             if tool(ui, kind, name, key.name(), app.tool == kind).clicked() {
                 app.tool = kind;

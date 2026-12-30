@@ -1,7 +1,7 @@
 //! Zeichenfläche: Bett, Blatt, Linien, Auswahl mit der Maus.
 
 use crate::app::{Stage, Studio, Tool};
-use crate::{text, theme};
+use crate::{text, theme, widgets};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Sense, Shape,
     Stroke, StrokeKind, pos2, vec2,
@@ -77,20 +77,123 @@ impl Map {
     }
 }
 
+const HEADER: f32 = 30.0;
+const GAP: f32 = 2.0;
+
 pub fn show(app: &mut Studio, ui: &mut egui::Ui) {
     let frame = egui::Frame::new().fill(theme::CANVAS);
     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-        let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-        let map = navigate(app, ui, &response);
-        background(app, &painter, map);
-        if app.stage.edits() {
-            edit(app, ui, &response, &painter, map);
+        if app.panes.len() < 2 || app.stage == Stage::Calibrate {
+            pane(app, ui);
         } else {
-            preview(app, &painter, map);
+            split(app, ui);
         }
-        rulers(&painter, map, response.rect, response.hover_pos());
-        overlay(app, ui, &response, &painter, map);
     });
+}
+
+fn split(app: &mut Studio, ui: &mut egui::Ui) {
+    let full = ui.max_rect();
+    ui.painter().rect_filled(full, 0.0, theme::LINE);
+    let n = app.panes.len();
+    let width = (full.width() - GAP * (n - 1) as f32) / n as f32;
+    let (mut activate, mut close, mut hovered) = (None, None, None);
+    for i in 0..n {
+        let left = full.left() + (width + GAP) * i as f32;
+        let rect = egui::Rect::from_min_size(pos2(left, full.top()), vec2(width, full.height()));
+        let head = egui::Rect::from_min_size(rect.min, vec2(width, HEADER));
+        let body = egui::Rect::from_min_max(head.left_bottom(), rect.max);
+        app.swap_pane(i);
+        ui.push_id(("pane", i), |ui| {
+            let builder = egui::UiBuilder::new().max_rect(head);
+            ui.scope_builder(builder, |ui| {
+                let (changed, closed) = header(app, ui, i == app.active);
+                activate = activate.or(changed.then_some(i));
+                close = close.or(closed.then_some(i));
+            });
+            let builder = egui::UiBuilder::new().max_rect(body);
+            ui.scope_builder(builder, |ui| {
+                ui.set_clip_rect(body.intersect(ui.clip_rect()));
+                let r = pane(app, ui);
+                if r.is_pointer_button_down_on() {
+                    activate = Some(i);
+                }
+                if r.hovered() {
+                    hovered = Some(i);
+                }
+            });
+        });
+        app.swap_pane(i);
+    }
+    if let Some(i) = activate {
+        app.activate(i);
+    }
+    if app.linked {
+        let from = hovered.unwrap_or(app.active);
+        app.swap_pane(from);
+        let (center, zoom) = (app.view.center, app.view.zoom);
+        app.swap_pane(from);
+        let others = app.panes.iter_mut().map(|p| &mut p.view);
+        for v in others.chain([&mut app.view]) {
+            (v.center, v.zoom) = (center, zoom);
+        }
+    }
+    if let Some(i) = close {
+        app.close_pane(i);
+    }
+}
+
+/// Registerkarten eines Felds. Liefert, ob gewechselt und ob geschlossen wurde.
+fn header(app: &mut Studio, ui: &mut egui::Ui, active: bool) -> (bool, bool) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, theme::PANEL);
+    if active {
+        let line = Stroke::new(2.0, theme::ACCENT);
+        ui.painter().hline(rect.x_range(), rect.top() + 1.0, line);
+    }
+    let inner = rect.shrink2(vec2(6.0, 3.0));
+    let tabs = inner.with_max_x(inner.right() - 24.0);
+    let mut stage = app.stage;
+    let builder = egui::UiBuilder::new().max_rect(tabs);
+    ui.scope_builder(builder, |ui| {
+        if tabs.width() >= 340.0 {
+            widgets::segments(ui, &mut stage, &text::STAGES);
+        } else {
+            // Schmal passen die Namen nicht nebeneinander.
+            let name = text::STAGES.iter().find(|s| s.0 == stage);
+            ui.name_inputs(text::VIEW, |ui| {
+                egui::ComboBox::from_id_salt("stage")
+                    .width(ui.available_width())
+                    .selected_text(name.map_or("", |s| s.1))
+                    .show_ui(ui, |ui| {
+                        for (s, name) in text::STAGES {
+                            ui.selectable_value(&mut stage, s, name);
+                        }
+                    });
+            });
+        }
+    });
+    let changed = stage != app.stage;
+    app.stage = stage;
+    let builder = egui::UiBuilder::new().max_rect(inner.with_min_x(inner.right() - 20.0));
+    let closed = ui.scope_builder(builder, |ui| {
+        widgets::icon(ui, widgets::Icon::Close, text::CLOSE_VIEW).clicked()
+    });
+    (changed, closed.inner)
+}
+
+/// Eine Zeichenfläche mit dem Schritt aus `app.stage`
+fn pane(app: &mut Studio, ui: &mut egui::Ui) -> egui::Response {
+    let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+    let map = navigate(app, ui, &response);
+    background(app, &painter, map);
+    if app.stage.edits() {
+        edit(app, ui, &response, &painter, map);
+    } else {
+        preview(app, &painter, map);
+    }
+    rulers(&painter, map, response.rect, response.hover_pos());
+    overlay(app, ui, &response, &painter, map);
+    response
 }
 
 fn navigate(app: &mut Studio, ui: &egui::Ui, r: &egui::Response) -> Map {

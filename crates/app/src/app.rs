@@ -41,6 +41,13 @@ impl Stage {
     }
 }
 
+/// Ein Feld der geteilten Ansicht
+#[derive(Default)]
+pub(crate) struct Pane {
+    pub stage: Stage,
+    pub view: View,
+}
+
 /// Werkzeug auf der Zeichenfläche
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tool {
@@ -82,6 +89,11 @@ pub struct Studio {
     pub stage: Stage,
     pub selected: Option<u32>,
     pub(crate) view: View,
+    /// Felder der geteilten Ansicht. Das aktive steht in `stage` und `view`.
+    pub(crate) panes: Vec<Pane>,
+    pub(crate) active: usize,
+    /// Alle Felder zeigen denselben Ausschnitt
+    pub(crate) linked: bool,
     pub tolerance: f64,
     pub show_travel: bool,
     /// Bild blass unter den Linien zeigen
@@ -126,6 +138,9 @@ impl Default for Studio {
             stage: Stage::Image,
             selected: None,
             view: View::default(),
+            panes: vec![Pane::default()],
+            active: 0,
+            linked: true,
             tolerance: 0.05,
             show_travel: true,
             show_image: false,
@@ -277,6 +292,78 @@ impl Studio {
             self.touch();
         }
         self.stage = stage;
+    }
+
+    /// Tauscht ein Feld mit dem aktiven Zustand. Zweimal aufgerufen ist alles wie vorher.
+    pub(crate) fn swap_pane(&mut self, i: usize) {
+        if i != self.active
+            && let Some(p) = self.panes.get_mut(i)
+        {
+            std::mem::swap(&mut self.stage, &mut p.stage);
+            std::mem::swap(&mut self.view, &mut p.view);
+        }
+    }
+
+    pub(crate) fn activate(&mut self, i: usize) {
+        if i < self.panes.len() && i != self.active {
+            let old = self.active;
+            self.swap_pane(i);
+            // Was eben noch aktiv war, liegt jetzt im Feld `i` und gehört an seinen Platz.
+            self.panes.swap(i, old);
+            self.active = i;
+        }
+    }
+
+    /// Schritte aller sichtbaren Felder
+    pub(crate) fn stages(&self) -> impl Iterator<Item = Stage> {
+        let split = self.stage != Stage::Calibrate;
+        let all = self.panes.iter().enumerate();
+        all.filter_map(move |(i, p)| match i == self.active {
+            true => Some(self.stage),
+            false => split.then_some(p.stage),
+        })
+    }
+
+    pub fn visible_stages(&self) -> Vec<Stage> {
+        self.stages().collect()
+    }
+
+    pub fn set_pane_count(&mut self, n: usize) {
+        while self.panes.len() > n.max(1) {
+            let last = self.panes.len() - 1;
+            if self.active == last {
+                self.activate(last - 1);
+                // Das zuletzt benutzte Feld bleibt, sein Nachbar geht.
+                self.swap_pane(last);
+            }
+            self.panes.pop();
+        }
+        while self.panes.len() < n {
+            let shown: Vec<Stage> = self.stages().collect();
+            let next = [Stage::Image, Stage::Lines, Stage::Preview, Stage::Pens];
+            let stage = next.into_iter().find(|s| !shown.contains(s));
+            self.panes.push(Pane {
+                stage: stage.unwrap_or_default(),
+                view: View::default(),
+            });
+        }
+        self.view.fit();
+        self.panes.iter_mut().for_each(|p| p.view.fit());
+    }
+
+    pub(crate) fn close_pane(&mut self, i: usize) {
+        if self.panes.len() < 2 || i >= self.panes.len() {
+            return;
+        }
+        if i == self.active {
+            self.activate(if i == 0 { 1 } else { i - 1 });
+        }
+        self.panes.remove(i);
+        if self.active > i {
+            self.active -= 1;
+        }
+        self.view.fit();
+        self.panes.iter_mut().for_each(|p| p.view.fit());
     }
 
     /// Nach jeder Änderung am Projekt aufrufen.

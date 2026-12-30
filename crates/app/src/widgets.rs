@@ -210,6 +210,9 @@ pub enum Icon {
     Up,
     Down,
     Plus,
+    Close,
+    Panes(usize),
+    Link,
     Tool(Tool),
     Play,
     Pause,
@@ -233,6 +236,11 @@ pub fn icon(ui: &mut Ui, icon: Icon, name: &str) -> Response {
 
 /// Werkzeugknopf mit Auswahlzustand
 pub fn tool(ui: &mut Ui, kind: Tool, name: &str, key: &str, on: bool) -> Response {
+    toggle(ui, Icon::Tool(kind), name, on).on_hover_text(format!("{name}  {key}"))
+}
+
+/// Gezeichneter Knopf mit Auswahlzustand
+pub fn toggle(ui: &mut Ui, icon: Icon, name: &str, on: bool) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     let fill = match (on, r.hovered()) {
@@ -243,8 +251,8 @@ pub fn tool(ui: &mut Ui, kind: Tool, name: &str, key: &str, on: bool) -> Respons
     ui.painter().rect_filled(rect, 3.0, fill);
     let color = if on { Color32::WHITE } else { theme::TEXT };
     let stroke = Stroke::new(1.4, color);
-    draw_icon(ui.painter(), rect.center(), Icon::Tool(kind), stroke);
-    r.on_hover_text(format!("{name}  {key}"))
+    draw_icon(ui.painter(), rect.center(), icon, stroke);
+    r
 }
 
 fn draw_tool(p: &egui::Painter, c: Pos2, tool: Tool, s: Stroke) {
@@ -343,6 +351,24 @@ fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, s: Stroke) {
             for x in [-2.8, 2.8] {
                 let bar = Rect::from_center_size(c + vec2(x, 0.0), vec2(2.8, 10.0));
                 p.rect_filled(bar, 0.5, s.color);
+            }
+        }
+        Icon::Close => {
+            p.line_segment([c - vec2(3.8, 3.8), c + vec2(3.8, 3.8)], s);
+            p.line_segment([c + vec2(-3.8, 3.8), c + vec2(3.8, -3.8)], s);
+        }
+        Icon::Panes(n) => {
+            let r = Rect::from_center_size(c, vec2(15.0, 11.0));
+            p.rect_stroke(r, 1.0, s, StrokeKind::Middle);
+            for i in 1..n {
+                let x = r.left() + r.width() * i as f32 / n as f32;
+                p.vline(x, r.y_range(), s);
+            }
+        }
+        Icon::Link => {
+            for x in [-3.4, 3.4] {
+                let r = Rect::from_center_size(c + vec2(x, 0.0), vec2(7.6, 5.6));
+                p.rect_stroke(r, 2.8, s, StrokeKind::Middle);
             }
         }
         Icon::Plus => {
