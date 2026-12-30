@@ -2,6 +2,7 @@
 
 use super::coords::nozzle_to_pen;
 use super::parse::Command;
+use crate::doc::Pen;
 use crate::geom::{Point, Polyline, length, pt};
 use crate::profile::Profile;
 
@@ -14,14 +15,18 @@ pub struct PenZ {
     pub contact: f64,
     pub down: f64,
     pub up: f64,
+    /// Stift relativ zur Düse
+    pub offset: Point,
 }
 
 impl PenZ {
-    pub fn new(p: &Profile, z_offset: f64) -> Self {
+    pub fn new(p: &Profile, pen: &Pen) -> Self {
+        let z_offset = pen.z_offset;
         Self {
             contact: p.contact_z + z_offset,
             down: p.z_down() + z_offset,
             up: p.z_up() + z_offset,
+            offset: p.offset + pen.offset,
         }
     }
 }
@@ -77,6 +82,21 @@ pub struct Stroke {
     pub line: usize,
 }
 
+impl Stroke {
+    /// Rest des Strichs ab einem Zeitpunkt, `None`, wenn er dann fertig ist
+    pub fn after(&self, time: f64) -> Option<Polyline> {
+        let done = self.times.partition_point(|&t| t <= time);
+        if done == 0 {
+            return Some(self.points.clone());
+        }
+        let (&b, &to) = self.points.get(done).zip(self.times.get(done))?;
+        let (a, from) = (self.points[done - 1], self.times[done - 1]);
+        let mut line = vec![a + (b - a) * ((time - from) / (to - from).max(1e-9))];
+        line.extend(&self.points[done..]);
+        Some(line)
+    }
+}
+
 /// Kennzahlen einer Datei
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Stats {
@@ -96,16 +116,26 @@ pub struct Trace {
     pub travels: Vec<(Point, Point)>,
     /// Beginn und Ende jeder Leerfahrt
     pub travel_times: Vec<(f64, f64)>,
+    /// Lage jedes Stifts relativ zur Düse
+    offsets: Vec<Point>,
 }
 
 impl Trace {
-    pub fn new(commands: &[Command], profile: &Profile, pen_z: &[PenZ]) -> Self {
+    /// `probe`: Nach dem ersten Hinweis folgt ein Testlauf mit eigenem Hinweis.
+    pub fn new(commands: &[Command], profile: &Profile, pen_z: &[PenZ], probe: bool) -> Self {
         let mut t = Trace {
             moves: moves(commands),
+            offsets: pen_z.iter().map(|z| z.offset).collect(),
             ..Trace::default()
         };
         plan_times(&mut t.moves, profile.accel.max(1.0));
-        t.collect_strokes(profile, pen_z);
+        if probe {
+            // Der Hinweis nach dem Testlauf wechselt den Stift nicht.
+            for m in t.moves.iter_mut().filter(|m| m.pauses > 1) {
+                m.pauses -= 1;
+            }
+        }
+        t.collect_strokes(pen_z);
         t
     }
 
@@ -150,8 +180,33 @@ impl Trace {
         (p.x.is_finite() && p.y.is_finite()).then_some(p)
     }
 
-    fn collect_strokes(&mut self, profile: &Profile, pen_z: &[PenZ]) {
-        let pen_at = |p: Pos| nozzle_to_pen(pt(p.x, p.y), profile.offset);
+    /// Stiftspitze zu einem Zeitpunkt
+    pub fn pen_position(&self, time: f64) -> Option<Point> {
+        let p = self.position(time)?;
+        let i = self.moves.partition_point(|m| m.start_time <= time);
+        let pen = self.moves.get(i.checked_sub(1)?)?.pauses.saturating_sub(1);
+        let offset = self.offsets.get(pen).or(self.offsets.last())?;
+        Some(nozzle_to_pen(pt(p.x, p.y), *offset))
+    }
+
+    /// Zeitpunkt, zu dem der Stift einer Stelle am nächsten kommt, höchstens `reach` entfernt.
+    /// Liegen mehrere Striche übereinander, zählt der letzte.
+    pub fn time_at(&self, p: Point, reach: f64) -> Option<f64> {
+        let mut best = (reach, None);
+        for s in &self.strokes {
+            for (w, t) in s.points.windows(2).zip(s.times.windows(2)) {
+                let d = w[1] - w[0];
+                let k = ((p - w[0]).dot(d) / d.dot(d).max(1e-12)).clamp(0.0, 1.0);
+                let dist = (w[0] + d * k).dist(p);
+                if dist <= best.0 {
+                    best = (dist, Some(t[0] + (t[1] - t[0]) * k));
+                }
+            }
+        }
+        best.1
+    }
+
+    fn collect_strokes(&mut self, pen_z: &[PenZ]) {
         let mut current: Option<Stroke> = None;
         for m in &self.moves {
             let Some(pen) = m.pauses.checked_sub(1) else {
@@ -160,6 +215,7 @@ impl Trace {
             let Some(z) = pen_z.get(pen).or(pen_z.last()) else {
                 continue;
             };
+            let pen_at = |p: Pos| nozzle_to_pen(pt(p.x, p.y), z.offset);
             let lowered = m.to.z < z.up - EPS;
             if lowered && current.is_none() {
                 current = Some(Stroke {

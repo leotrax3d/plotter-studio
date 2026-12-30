@@ -117,16 +117,20 @@ impl Profile {
     }
     /// Erlaubter Bereich des Stifts: auf dem Bett und für die Düse erreichbar.
     pub fn drawing_area(&self) -> Rect {
+        self.area_for(self.offset)
+    }
+    /// Dasselbe für einen Stift, der etwas anders in seiner Kassette sitzt.
+    pub fn area_for(&self, offset: Point) -> Rect {
         let n = self.nozzle_area();
         let bed = self.bed();
         Rect {
             min: pt(
-                (n.min.x + self.offset.x).max(bed.min.x),
-                (n.min.y + self.offset.y).max(bed.min.y),
+                (n.min.x + offset.x).max(bed.min.x),
+                (n.min.y + offset.y).max(bed.min.y),
             ),
             max: pt(
-                (n.max.x + self.offset.x).min(bed.max.x),
-                (n.max.y + self.offset.y).min(bed.max.y),
+                (n.max.x + offset.x).min(bed.max.x),
+                (n.max.y + offset.y).min(bed.max.y),
             ),
         }
     }

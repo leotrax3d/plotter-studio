@@ -69,6 +69,7 @@ pub fn jobs(step: Step, test: &HeightTest, profile: &Profile, pen: &Pen) -> Vec<
     let mut job = PenJob::new(Pen {
         // Eingemessen wird ohne Korrektur einzelner Stifte.
         z_offset: 0.0,
+        offset: pt(0.0, 0.0),
         ..pen.clone()
     });
     let area = profile.drawing_area();

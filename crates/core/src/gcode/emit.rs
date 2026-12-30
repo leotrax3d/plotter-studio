@@ -2,7 +2,7 @@
 
 use super::coords::pen_to_nozzle;
 use crate::doc::PenJob;
-use crate::geom::Point;
+use crate::geom::{Point, Rect, pt};
 use crate::profile::Profile;
 use std::fmt::Write;
 
@@ -89,6 +89,9 @@ pub fn generate(profile: &Profile, jobs: &[PenJob], date: &str, seconds: Option<
         };
         let _ = writeln!(g, "; --- Stift {}: {} ---", i + 1, colors[i]);
         g.push_str(&fill(template, profile, &colors[i]));
+        if let Some(r) = job.probe.filter(|_| i == 0) {
+            probe(&mut g, profile, job, &r);
+        }
         draw(&mut g, profile, job);
     }
     if !jobs.is_empty() {
@@ -97,6 +100,34 @@ pub fn generate(profile: &Profile, jobs: &[PenJob], date: &str, seconds: Option<
     }
     g
 }
+
+/// Fährt angehoben einmal außen herum und wartet dann an der Wechselposition.
+fn probe(g: &mut String, p: &Profile, job: &PenJob, r: &Rect) {
+    let up = num(p.z_up() + job.pen.z_offset);
+    let (fz, ft) = (feed(p.z_speed), feed(p.travel_speed));
+    let slow = feed(p.travel_speed.min(60.0));
+    let (a, b) = (r.min, r.max);
+    g.push_str("; --- Testlauf ---\n");
+    for (i, q) in [a, pt(b.x, a.y), b, pt(a.x, b.y), a]
+        .into_iter()
+        .enumerate()
+    {
+        let n = pen_to_nozzle(q, p.offset + job.pen.offset);
+        let f = if i == 0 { &ft } else { &slow };
+        let _ = writeln!(g, "G0 X{} Y{} F{f}", num(n.x), num(n.y));
+        if i == 0 {
+            let _ = writeln!(g, "G1 Z{up} F{fz}");
+        }
+    }
+    g.push_str(&fill(PROBE_END, p, ""));
+}
+
+const PROBE_END: &str = "G1 Z{z_wechsel} F{f_z}
+G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+M400
+M117 Testlauf fertig
+M0 Testlauf fertig. Liegt das Blatt richtig? Dann weiter
+";
 
 fn header(
     g: &mut String,
@@ -127,7 +158,9 @@ fn header(
         let [r, gr, b] = job.pen.color;
         let _ = writeln!(
             g,
-            "; Farbe: {name} #{r:02x}{gr:02x}{b:02x}, Z-Korrektur {}",
+            "; Farbe: {name} #{r:02x}{gr:02x}{b:02x}, Korrektur X{} Y{} Z{}",
+            num(job.pen.offset.x),
+            num(job.pen.offset.y),
             num(job.pen.z_offset)
         );
     }
@@ -145,7 +178,7 @@ fn draw(g: &mut String, profile: &Profile, job: &PenJob) {
         feed(job.pen.speed),
     );
     let xy = |p: Point| {
-        let n = pen_to_nozzle(p, profile.offset);
+        let n = pen_to_nozzle(p, profile.offset + job.pen.offset);
         (num(n.x), num(n.y))
     };
     for (i, line) in job.lines.iter().enumerate() {

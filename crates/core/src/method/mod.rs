@@ -35,6 +35,41 @@ impl Method {
     }
 }
 
+impl Method {
+    /// Strichabstand passend zur Strichbreite. Beim Standardstift mit 0,5 mm ergeben sich
+    /// die Standardwerte der Verfahren.
+    pub fn fit_pen(&mut self, width: f64) {
+        let mm = |k: f64, lo: f64, hi: f64| ((width * k * 100.0).round() / 100.0).clamp(lo, hi);
+        match self {
+            Self::Sketch(p) => p.spacing = mm(1.2, 0.3, 5.0),
+            Self::Hatch(p) => p.spacing = mm(3.0, 0.3, 8.0),
+            Self::Waves(p) => {
+                p.spacing = mm(5.0, 0.5, 10.0);
+                p.wavelength = mm(3.2, 0.5, 10.0);
+            }
+            Self::Flow(p) => p.spacing = mm(1.6, 0.3, 5.0),
+            Self::Contour(_) | Self::Centerline(_) | Self::Dots(_) => {}
+        }
+    }
+
+    pub fn has_spacing(&self) -> bool {
+        matches!(
+            self,
+            Self::Sketch(_) | Self::Hatch(_) | Self::Waves(_) | Self::Flow(_)
+        )
+    }
+}
+
+/// Gespeicherte Einstellungen eines Verfahrens
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    pub method: Method,
+    pub smooth: crate::smooth::Settings,
+    /// Abstände an die Strichbreite anpassen
+    pub fit: bool,
+}
+
 impl Default for Method {
     fn default() -> Self {
         Self::Sketch(sketch::Params::default())
@@ -154,6 +189,46 @@ pub fn simplify(line: &[Point], tol: f64) -> Polyline {
     }
     let kept = line.iter().zip(keep).filter(|(_, k)| *k);
     kept.map(|(p, _)| *p).collect()
+}
+
+/// Schneidet Linien dort auf, wo `keep` 0 ist. Kurze Reste entfallen.
+pub(crate) fn clip(lines: Vec<Polyline>, keep: &Field) -> Vec<Polyline> {
+    const LEAST: f64 = 0.8;
+    let step = (keep.mm_per_px * 0.5).clamp(0.05, 0.5);
+    let open = |p: Point| keep.brightness(p) > 0.5;
+    let mut out = Vec::new();
+    for line in lines {
+        let Some(&first) = line.first() else {
+            continue;
+        };
+        let mut part = if open(first) { vec![first] } else { Vec::new() };
+        let mut whole = !part.is_empty();
+        for w in line.windows(2) {
+            let n = (w[0].dist(w[1]) / step).ceil().max(1.0) as usize;
+            let mut before = w[0];
+            for i in 1..=n {
+                let p = w[0] + (w[1] - w[0]) * (i as f64 / n as f64);
+                match (open(p), part.is_empty()) {
+                    (true, true) => part.push(p),
+                    (false, false) => {
+                        part.push(before);
+                        whole = false;
+                        let done = std::mem::take(&mut part);
+                        out.extend((length(&done) >= LEAST).then_some(done));
+                    }
+                    _ => {}
+                }
+                before = p;
+            }
+            if !part.is_empty() && part.last() != Some(&w[1]) {
+                part.push(w[1]);
+            }
+        }
+        if whole || length(&part) >= LEAST {
+            out.extend((!part.is_empty()).then_some(part));
+        }
+    }
+    out
 }
 
 pub(crate) fn drop_short(lines: &mut Vec<Polyline>, min: f64) {

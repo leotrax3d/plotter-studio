@@ -5,16 +5,16 @@ pub mod check;
 pub mod coords;
 pub mod emit;
 pub mod parse;
+pub mod thumb;
 pub mod trace;
 
-use crate::doc::{Pen, PenJob};
-use crate::geom::Rect;
+use crate::doc::{Pen, PenJob, Plan};
+use crate::geom::{Rect, bounds};
 use crate::method::{Cancelled, Control};
-use crate::optimize::{self, optimize};
+use crate::optimize::optimize;
 use crate::profile::Profile;
 use check::{CheckContext, Report};
 use rayon::prelude::*;
-use std::time::Duration;
 use trace::{Stats, Trace};
 
 /// Fertige Datei samt dem, was beim Einlesen herauskam.
@@ -45,32 +45,70 @@ pub fn export(profile: &Profile, jobs: &[PenJob], paper: Option<Rect>, date: &st
     }
 }
 
-/// Rechenzeit je Stift für die Feinarbeit an der Reihenfolge
-const ORDER_LIMIT: Duration = Duration::from_secs(2);
+/// Lässt den ersten Stift vorab um alles herumfahren, was gezeichnet wird.
+fn set_probe(jobs: &mut [PenJob], on: bool) {
+    let boxes = jobs.iter().filter_map(|j| bounds(&j.lines));
+    let all = boxes.reduce(|a, b| a.union(&b));
+    if let Some(first) = jobs.first_mut() {
+        first.probe = all.filter(|_| on);
+    }
+}
 
 /// Wie [`export`], vorher werden die Wege optimiert.
 pub fn export_optimized(
     profile: &Profile,
     mut jobs: Vec<PenJob>,
-    settings: &optimize::Settings,
-    paper: Option<Rect>,
+    plan: &Plan,
     date: &str,
     ctl: &Control,
 ) -> Result<Export, Cancelled> {
     ctl.check()?;
-    let raw = emit::generate(profile, &jobs, date, None);
-    let before = inspect(profile, &jobs, paper, &raw).1.stats();
+    let add_marks = |jobs: &mut [PenJob]| {
+        if jobs.len() > 1 {
+            for j in jobs {
+                j.lines.splice(0..0, plan.marks.iter().cloned());
+            }
+        }
+    };
+    let mut raw = jobs.clone();
+    add_marks(&mut raw);
+    set_probe(&mut raw, plan.probe);
+    let text = emit::generate(profile, &raw, date, None);
+    let before = inspect(profile, &raw, plan.paper, &text).1.stats();
+    drop(raw);
     let home = coords::nozzle_to_pen(profile.change_pos, profile.offset);
     jobs.par_iter_mut().try_for_each(|job| {
         let lines = std::mem::take(&mut job.lines);
-        job.lines = optimize(lines, settings, home, ORDER_LIMIT, ctl)?;
+        job.lines = optimize(lines, &plan.optimize, home, ctl)?;
         Ok(())
     })?;
     jobs.retain(|j| !j.lines.is_empty());
+    add_marks(&mut jobs);
+    set_probe(&mut jobs, plan.probe);
     ctl.check()?;
-    let mut e = export(profile, &jobs, paper, date);
+    let mut e = export(profile, &jobs, plan.paper, date);
     e.before = Some(before);
     Ok(e)
+}
+
+/// Alles, was ab dem Zeitpunkt `time` noch zu zeichnen ist, als eigene vollständige Datei.
+/// `None`, wenn nichts mehr übrig ist.
+pub fn export_rest(
+    profile: &Profile,
+    e: &Export,
+    time: f64,
+    plan: &Plan,
+    date: &str,
+) -> Option<Export> {
+    let mut jobs: Vec<PenJob> = e.pens.iter().cloned().map(PenJob::new).collect();
+    for s in &e.trace.strokes {
+        if let (Some(job), Some(line)) = (jobs.get_mut(s.pen), s.after(time)) {
+            job.lines.push(line);
+        }
+    }
+    jobs.retain(|j| !j.lines.is_empty());
+    set_probe(&mut jobs, plan.probe);
+    (!jobs.is_empty()).then(|| export(profile, &jobs, plan.paper, date))
 }
 
 /// Liest beliebigen G-Code ein und prüft ihn gegen Profil und geplante Linien.
@@ -82,7 +120,7 @@ pub fn inspect(
 ) -> (Report, Trace) {
     let ctx = CheckContext::for_jobs(profile, jobs, paper);
     let commands = parse::parse(gcode);
-    let trace = Trace::new(&commands, profile, &ctx.pen_z);
+    let trace = Trace::new(&commands, profile, &ctx.pen_z, ctx.probe());
     let report = check::check(&ctx, &commands, &trace);
     (report, trace)
 }

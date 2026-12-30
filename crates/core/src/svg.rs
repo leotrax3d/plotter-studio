@@ -1,6 +1,8 @@
 //! SVG-Import: löst Gruppen und Transformationen auf und macht Kurven zu Linienzügen.
 
-use crate::geom::{Point, Polyline, pt};
+use crate::fill::Area;
+use crate::geom::{Point, Polyline, Rect, bounds, pt};
+use std::sync::Arc;
 use usvg::tiny_skia_path::PathSegment;
 
 /// CSS-Pixel (96 dpi) in Millimeter
@@ -23,6 +25,8 @@ pub enum SvgNote {
 pub struct ColorGroup {
     pub color: [u8; 3],
     pub lines: Vec<Polyline>,
+    /// Gefüllte Flächen dieser Farbe und was sie verdeckt, in Malreihenfolge
+    pub areas: Vec<Area>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -56,11 +60,67 @@ pub fn import(data: &[u8], tolerance: f64) -> Result<SvgImport, SvgError> {
         height: f64::from(size.height()) * MM_PER_PX,
         ..SvgImport::default()
     };
-    walk(tree.root(), &mut out, tolerance.max(0.001));
+    let mut fills = Vec::new();
+    walk(tree.root(), &mut out, &mut fills, tolerance.max(0.001));
+    assign_fills(&mut out, &fills);
+    // Weiß auf Papier sieht man nicht. Nur eine rein weiße Grafik behält ihre Linien.
+    if out.groups.iter().any(|g| !is_white(g.color)) {
+        out.groups.retain(|g| !is_white(g.color));
+    }
     if out.groups.is_empty() {
         return Err(SvgError::Empty);
     }
     Ok(out)
+}
+
+/// Gefüllte Fläche beim Einlesen
+struct Painted {
+    color: [u8; 3],
+    rings: Arc<Vec<Polyline>>,
+    even_odd: bool,
+    opaque: bool,
+    bounds: Rect,
+}
+
+/// Fast Weißes gilt als Papier. Es verdeckt, wird aber nicht gezeichnet.
+fn is_white(c: [u8; 3]) -> bool {
+    c.iter().all(|&v| v > 242)
+}
+
+/// Verteilt die Flächen auf ihre Farben. Was später gemalt wird, verdeckt.
+fn assign_fills(out: &mut SvgImport, fills: &[Painted]) {
+    let white = is_white;
+    for f in fills.iter().filter(|f| !white(f.color)) {
+        if !out.groups.iter().any(|g| g.color == f.color) {
+            out.groups.push(ColorGroup {
+                color: f.color,
+                lines: Vec::new(),
+                areas: Vec::new(),
+            });
+        }
+    }
+    for g in out.groups.iter_mut().filter(|g| !white(g.color)) {
+        let mut own: Vec<Rect> = Vec::new();
+        for f in fills {
+            let mine = f.color == g.color;
+            let touches = |r: &Rect| {
+                r.min.x < f.bounds.max.x
+                    && r.max.x > f.bounds.min.x
+                    && r.min.y < f.bounds.max.y
+                    && r.max.y > f.bounds.min.y
+            };
+            if mine {
+                own.push(f.bounds);
+            } else if !(f.opaque && own.iter().any(touches)) {
+                continue;
+            }
+            g.areas.push(Area {
+                rings: f.rings.clone(),
+                even_odd: f.even_odd,
+                own: mine,
+            });
+        }
+    }
 }
 
 fn note(out: &mut SvgImport, n: SvgNote) {
@@ -69,16 +129,16 @@ fn note(out: &mut SvgImport, n: SvgNote) {
     }
 }
 
-fn walk(group: &usvg::Group, out: &mut SvgImport, tol: f64) {
+fn walk(group: &usvg::Group, out: &mut SvgImport, fills: &mut Vec<Painted>, tol: f64) {
     if group.clip_path().is_some() || group.mask().is_some() {
         note(out, SvgNote::ClipIgnored);
     }
     for node in group.children() {
         match node {
-            usvg::Node::Group(g) => walk(g, out, tol),
-            usvg::Node::Text(t) => walk(t.flattened(), out, tol),
+            usvg::Node::Group(g) => walk(g, out, fills, tol),
+            usvg::Node::Text(t) => walk(t.flattened(), out, fills, tol),
             usvg::Node::Image(_) => note(out, SvgNote::ImagesSkipped),
-            usvg::Node::Path(p) if p.is_visible() => path(p, out, tol),
+            usvg::Node::Path(p) if p.is_visible() => path(p, out, fills, tol),
             usvg::Node::Path(_) => {}
         }
     }
@@ -95,7 +155,7 @@ fn paint_color(paint: &usvg::Paint) -> [u8; 3] {
     c.map_or([0, 0, 0], |c| [c.red, c.green, c.blue])
 }
 
-fn path(p: &usvg::Path, out: &mut SvgImport, tol: f64) {
+fn path(p: &usvg::Path, out: &mut SvgImport, fills: &mut Vec<Painted>, tol: f64) {
     // Flächen ohne Strich werden als Umriss gezeichnet.
     let Some(paint) = p
         .stroke()
@@ -158,9 +218,22 @@ fn path(p: &usvg::Path, out: &mut SvgImport, tol: f64) {
     if lines.is_empty() {
         return;
     }
+    if let (Some(f), Some(b)) = (p.fill(), bounds(&lines)) {
+        fills.push(Painted {
+            color: paint_color(f.paint()),
+            rings: Arc::new(lines.clone()),
+            even_odd: f.rule() == usvg::FillRule::EvenOdd,
+            opaque: f.opacity().get() > 0.5,
+            bounds: b,
+        });
+    }
     match out.groups.iter_mut().find(|g| g.color == color) {
         Some(g) => g.lines.append(&mut lines),
-        None => out.groups.push(ColorGroup { color, lines }),
+        None => out.groups.push(ColorGroup {
+            color,
+            lines,
+            areas: Vec::new(),
+        }),
     }
 }
 

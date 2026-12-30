@@ -52,3 +52,50 @@ fn fehler_statt_absturz() {
         <path d="M0 0H9" stroke="red" stroke-dasharray="1 1"/></svg>"#;
     assert_eq!(import(dash, 0.1).unwrap().notes, [SvgNote::DashIgnored]);
 }
+
+#[test]
+fn flaechen_werden_schraffiert() {
+    use plotter_core::doc::{Layer, Pen, Project};
+    use plotter_core::store;
+    // Schwarzes Quadrat mit weißem Kreis darin, daneben ein blauer Kasten mit rotem Strich
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 100 50">
+        <rect width="40" height="40"/><circle cx="20" cy="20" r="10" fill="#fff"/>
+        <rect x="60" width="20" height="20" fill="#00f" stroke="#f00"/></svg>"##;
+    let i = import(svg, 0.05).unwrap();
+    let mut p = Project::default();
+    let pen = Pen::default();
+    for (n, g) in i.groups.into_iter().enumerate() {
+        let name = format!("{:02x?}", g.color);
+        let l = Layer::from_vector(n as u32 + 1, name, &pen, g.color, g.lines, g.areas);
+        p.layers.push(l);
+    }
+    let find = |p: &Project, c: &str| p.layers.iter().position(|l| l.name == c).unwrap();
+    let black = find(&p, "[00, 00, 00]");
+    let lines = p.layers[black].placed();
+    assert!(lines.len() > 40);
+    // Der weiße Kreis bleibt frei. SVG-Mitte (20, 20) liegt bei (20, 30).
+    for l in &lines {
+        let mid = (l[0] + l[1]) * 0.5;
+        assert!(l.len() > 2 || mid.dist(pt(20.0, 30.0)) > 9.5, "{l:?}");
+    }
+    // Weiß verdeckt nur und wird keine Ebene.
+    assert!(p.layers.iter().all(|l| l.name != "[ff, ff, ff]"));
+    assert!(p.layers[find(&p, "[ff, 00, 00]")].fill.is_none());
+    // Blau ohne eigenen Strich ist eine Ebene nur aus Fläche.
+    let blue = find(&p, "[00, 00, ff]");
+    let b = p.layers[blue].placed_bounds().unwrap();
+    assert!(b.min.dist(pt(60.0, 30.0)) < 0.01 && b.max.dist(pt(80.0, 50.0)) < 0.01);
+    // Doppelt so groß bei gleichem Abstand heißt etwa doppelt so viele Zeilen.
+    let before = p.layers[blue].lines.len();
+    p.layers[blue].placement.scale = pt(2.0, 2.0);
+    assert!(p.fit_pens() && !p.fit_pens());
+    let after = p.layers[blue].lines.len();
+    assert!(after.abs_diff(2 * before) <= 3, "{before} {after}");
+
+    let path = std::env::temp_dir().join(format!("flaechen-{}.plotter", std::process::id()));
+    store::save_project(&path, &p).unwrap();
+    let back = store::load_project(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(back.layers[blue].lines.len(), after);
+    assert_eq!(back.layers[blue].fill.as_ref().unwrap().areas.len(), 1);
+}

@@ -6,7 +6,7 @@ use crate::{text, theme};
 use eframe::egui::{self, Align, Frame, Layout, Panel, Slider, Ui};
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Player {
+pub struct Player {
     /// Sekunden seit Beginn. `None` zeigt die fertige Zeichnung.
     pub time: Option<f64>,
     pub playing: bool,

@@ -1,9 +1,9 @@
 //! Sicherheitsregeln, geprüft am fertigen G-Code.
 
-use plotter_core::doc::{Pen, PenJob};
+use plotter_core::doc::{Pen, PenJob, Plan, Project};
 use plotter_core::gcode::check::{IssueKind, Report, Severity};
 use plotter_core::gcode::{Export, export, inspect, parse};
-use plotter_core::geom::{Polyline, pt};
+use plotter_core::geom::{Polyline, Rect, pt};
 use plotter_core::profile::Profile;
 
 fn jobs() -> Vec<PenJob> {
@@ -294,8 +294,7 @@ fn optimiert_und_zeitlich_abspielbar() {
         lines,
         ..PenJob::new(Pen::default())
     };
-    let s = plotter_core::optimize::Settings::default();
-    let e = export_optimized(&p, vec![job], &s, None, "", &Control::default()).unwrap();
+    let e = export_optimized(&p, vec![job], &Plan::default(), "", &Control::default()).unwrap();
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
     let (before, after) = (e.before.unwrap(), e.trace.stats());
     assert!((before.draw - after.draw).abs() < 0.1);
@@ -310,4 +309,111 @@ fn optimiert_und_zeitlich_abspielbar() {
         assert!(pen.dist(s.points[1]) < 0.01 && there.z <= p.z_up());
     }
     assert_eq!(e.trace.position(-1.0), None);
+}
+
+#[test]
+fn testlauf_vor_dem_ersten_strich() {
+    let mut j = jobs();
+    j[0].probe = Some(Rect::new(30.0, 50.0, 180.0, 130.0));
+    let p = Profile::default();
+    let e = run(&p, &j);
+    assert_eq!(e.report.issues, vec![], "{}", e.gcode);
+    // Ein Hinweis mehr, die Stifte bleiben trotzdem richtig zugeordnet.
+    let pauses = parse::parse(&e.gcode)
+        .iter()
+        .filter(|c| c.is('M', 0))
+        .count();
+    assert_eq!(pauses, 4);
+    let pens: Vec<_> = e.trace.strokes.iter().map(|s| s.pen).collect();
+    assert_eq!(pens, [0, 0, 0, 1]);
+    // Bis zum zweiten Hinweis bleibt der Stift oben.
+    let before = e.gcode.find("Testlauf fertig").unwrap();
+    assert!(!e.gcode[..before].contains(&format!("Z{} ", p.z_down())));
+    // Fehlt der Hinweis oder ragt der Umriss hinaus, blockiert es.
+    let bad = e.gcode.replace(
+        "M0 Testlauf fertig. Liegt das Blatt richtig? Dann weiter\n",
+        "",
+    );
+    let r = inspect(&p, &j, None, &bad).0;
+    assert!(has(&r, |i| matches!(i, IssueKind::PauseCount { .. })));
+    j[0].probe = Some(Rect::new(5.0, 50.0, 180.0, 130.0));
+    assert!(has(&run(&p, &j).report, |i| matches!(
+        i,
+        IssueKind::PenOutside { .. }
+    )));
+}
+
+#[test]
+fn versatz_je_stift() {
+    let mut j = jobs();
+    j[0].pen.offset = pt(0.5, -0.25);
+    let e = run(&Profile::default(), &j);
+    assert_eq!(e.report.issues, vec![]);
+    // Spitze sitzt weiter rechts und vorn, also fährt die Düse weiter links und hinten.
+    assert!(e.gcode.contains("G0 X87.5 Y139.25 F"), "{}", e.gcode);
+    assert!(e.trace.strokes[0].points[0].dist(pt(100.0, 100.0)) < 1e-6);
+    // Der zweite Stift ist unberührt, am Rand reicht der Platz aber nicht mehr.
+    j[1].pen.offset = pt(0.5, 0.0);
+    let r = run(&Profile::default(), &j).report;
+    assert!(has(&r, |i| matches!(i, IssueKind::NozzleOutside { .. })));
+}
+
+#[test]
+fn passermarken_nur_bei_mehreren_stiften() {
+    use plotter_core::gcode::export_optimized;
+    use plotter_core::method::Control;
+    let project = Project {
+        marks: true,
+        probe: true,
+        ..Project::default()
+    };
+    let plan = project.plan();
+    assert_eq!(plan.marks.len(), 8);
+    let mut j = jobs();
+    j[1].lines = vec![vec![pt(50.0, 50.0), pt(90.0, 50.0)]];
+    let go = |j: Vec<PenJob>| {
+        let e = export_optimized(&project.profile, j, &plan, "", &Control::default()).unwrap();
+        assert_eq!(e.report.issues, vec![]);
+        e
+    };
+    assert_eq!(go(j[..1].to_vec()).trace.strokes.len(), 3);
+    let e = go(j);
+    let of = |pen| {
+        let s = e.trace.strokes.iter().filter(move |s| s.pen == pen);
+        s.take(8).map(|s| s.points.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(of(0), of(1));
+}
+
+#[test]
+fn rest_ab_einer_stelle() {
+    use plotter_core::gcode::export_rest;
+    use plotter_core::geom::length;
+    let p = Profile::default();
+    let e = run(&p, &jobs());
+    let plan = Plan {
+        probe: true,
+        ..Plan::default()
+    };
+    let drawn = |s: &[plotter_core::gcode::trace::Stroke]| -> f64 {
+        s.iter().map(|s| length(&s.points)).sum()
+    };
+    // Mitten im zweiten Strich
+    let w = &e.trace.strokes[1];
+    let t = (w.times[50] + w.times[51]) / 2.0;
+    let r = export_rest(&p, &e, t, &plan, "").unwrap();
+    assert_eq!(r.report.issues, vec![], "{}", r.gcode);
+    assert_eq!(r.trace.strokes.len(), 3);
+    let done = length(&w.points[..51]) + w.points[50].dist(w.points[51]) / 2.0;
+    let left = drawn(&e.trace.strokes[1..]) - done;
+    assert!((drawn(&r.trace.strokes) - left).abs() < 0.05);
+    // Nur noch der zweite Stift, dann gar nichts mehr
+    let t = e.trace.strokes[2].times.last().unwrap() + 0.01;
+    assert_eq!(export_rest(&p, &e, t, &plan, "").unwrap().pens.len(), 1);
+    let end = e.trace.total_time();
+    assert!(export_rest(&p, &e, end, &plan, "").is_none());
+    // Eine Stelle auf der Linie führt zum passenden Zeitpunkt.
+    let at = e.trace.time_at(w.points[80], 1.0).unwrap();
+    assert!((at - w.times[80]).abs() < 0.05);
+    assert!(e.trace.time_at(pt(240.0, 5.0), 1.0).is_none());
 }

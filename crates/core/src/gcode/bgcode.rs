@@ -4,6 +4,7 @@
 //! immer der Text, und [`pack`] liest das Ergebnis zur Kontrolle wieder aus.
 
 use crate::gcode::emit::{ascii, format_duration};
+use crate::gcode::thumb::Thumb;
 use std::fmt::Write as _;
 
 const MAGIC: &[u8; 4] = b"GCDE";
@@ -27,7 +28,7 @@ const LENGTH_BITS: u32 = 4;
 const BLOCK: usize = 65536;
 
 /// Verpackt fertigen G-Code. `None`, wenn das Auslesen nicht denselben Text ergibt.
-pub fn pack(gcode: &str, seconds: f64, date: &str) -> Option<Vec<u8>> {
+pub fn pack(gcode: &str, seconds: f64, date: &str, thumbs: &[Thumb]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(gcode.len() / 2);
     out.extend(MAGIC);
     out.extend(VERSION.to_le_bytes());
@@ -51,7 +52,14 @@ pub fn pack(gcode: &str, seconds: f64, date: &str) -> Option<Vec<u8>> {
         for (k, v) in pairs {
             let _ = writeln!(text, "{k}={v}");
         }
-        block(&mut out, kind, PLAIN, text.as_bytes(), text.len())?;
+        block(&mut out, kind, PLAIN, &[0], text.as_bytes(), text.len())?;
+        if kind == PRINTER_METADATA {
+            for t in thumbs {
+                // Format 2 ist QOI, das einzige, das die Firmware anzeigt.
+                let params = [2, t.width, t.height];
+                block(&mut out, THUMBNAIL, PLAIN, &params, &t.qoi, t.qoi.len())?;
+            }
+        }
     }
     let mut rest = gcode.as_bytes();
     while !rest.is_empty() {
@@ -64,13 +72,20 @@ pub fn pack(gcode: &str, seconds: f64, date: &str) -> Option<Vec<u8>> {
                 .map_or(n, |i| i + 1);
         }
         let (now, later) = rest.split_at(n);
-        block(&mut out, GCODE, HEATSHRINK_12_4, &compress(now), n)?;
+        block(&mut out, GCODE, HEATSHRINK_12_4, &[0], &compress(now), n)?;
         rest = later;
     }
     (unpack(&out)? == gcode.as_bytes()).then_some(out)
 }
 
-fn block(out: &mut Vec<u8>, kind: u16, compression: u16, data: &[u8], size: usize) -> Option<()> {
+fn block(
+    out: &mut Vec<u8>,
+    kind: u16,
+    compression: u16,
+    params: &[u16],
+    data: &[u8],
+    size: usize,
+) -> Option<()> {
     let start = out.len();
     out.extend(kind.to_le_bytes());
     out.extend(compression.to_le_bytes());
@@ -78,8 +93,8 @@ fn block(out: &mut Vec<u8>, kind: u16, compression: u16, data: &[u8], size: usiz
     if compression != PLAIN {
         out.extend(u32::try_from(data.len()).ok()?.to_le_bytes());
     }
-    // Kodierung: 0 heißt INI bei Metadaten und Klartext bei G-Code.
-    out.extend(0u16.to_le_bytes());
+    // Bei Metadaten und G-Code nur die Kodierung: 0 heißt INI und Klartext.
+    out.extend(params.iter().flat_map(|p| p.to_le_bytes()));
     out.extend(data);
     let sum = crc32(&out[start..]);
     out.extend(sum.to_le_bytes());
@@ -300,10 +315,10 @@ mod tests {
     fn hin_und_zurueck() {
         let long = sample(9000);
         for text in ["", "G", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", &long] {
-            let file = pack(text, 75.0, "2025-01-02").unwrap();
+            let file = pack(text, 75.0, "2025-01-02", &[]).unwrap();
             assert_eq!(unpack(&file).unwrap(), text.as_bytes());
         }
-        let file = pack(&long, 75.0, "").unwrap();
+        let file = pack(&long, 75.0, "", &[]).unwrap();
         assert!(
             file.len() * 10 < long.len() * 7,
             "{} {}",
@@ -314,7 +329,7 @@ mod tests {
 
     #[test]
     fn beschaedigte_datei_faellt_auf() {
-        let file = pack(&sample(300), 75.0, "").unwrap();
+        let file = pack(&sample(300), 75.0, "", &[]).unwrap();
         for i in (0..file.len()).step_by(7) {
             let mut bad = file.clone();
             bad[i] ^= 0x10;

@@ -100,6 +100,118 @@ impl<'de> Deserialize<'de> for Picture {
     }
 }
 
+/// Mit dem Pinsel bemalte Stellen, deckungsgleich mit dem unbearbeiteten Bild.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mask {
+    pub width: usize,
+    pub height: usize,
+    /// 0 blendet aus, 128 lässt alles, 255 zeichnet dichter.
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Brush {
+    #[default]
+    Hide,
+    Dense,
+    Restore,
+}
+
+impl Mask {
+    const NEUTRAL: u8 = 128;
+    /// Feiner lohnt nicht, und jeder Pinselstrich liegt im Verlauf.
+    const MAX_SIDE: f64 = 700.0;
+
+    pub fn new(p: &Picture) -> Self {
+        let k = (Self::MAX_SIDE / p.width.max(p.height) as f64).min(1.0);
+        let side = |n: usize| ((n as f64 * k).round() as usize).max(1);
+        let (width, height) = (side(p.width), side(p.height));
+        Self {
+            width,
+            height,
+            data: vec![Self::NEUTRAL; width * height],
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        self.data.iter().all(|&v| v == Self::NEUTRAL)
+    }
+
+    pub fn hides(&self) -> bool {
+        self.data.contains(&0)
+    }
+
+    /// Malt entlang eines Wegs. Punkte liegen zwischen 0 und 1, `radius` gilt in Maskenpunkten.
+    pub fn paint(&mut self, path: &[(f64, f64)], radius: f64, brush: Brush) {
+        let value = match brush {
+            Brush::Hide => 0,
+            Brush::Dense => 255,
+            Brush::Restore => Self::NEUTRAL,
+        };
+        let (w, h) = (self.width as f64, self.height as f64);
+        let at = |i: usize| (path[i].0 * w, path[i].1 * h);
+        let r = radius.max(0.5);
+        for i in 0..path.len() {
+            let (a, b) = (at(i.saturating_sub(1)), at(i));
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let clip = |v: f64, n: f64| v.clamp(0.0, n) as usize;
+            for y in clip((a.1.min(b.1) - r).floor(), h)..clip((a.1.max(b.1) + r).ceil(), h) {
+                for x in clip((a.0.min(b.0) - r).floor(), w)..clip((a.0.max(b.0) + r).ceil(), w) {
+                    let (px, py) = (x as f64 + 0.5 - a.0, y as f64 + 0.5 - a.1);
+                    let t = (px * dx + py * dy) / (dx * dx + dy * dy).max(1e-12);
+                    let t = t.clamp(0.0, 1.0);
+                    if (px - dx * t).hypot(py - dy * t) <= r {
+                        self.data[y * self.width + x] = value;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wert an einer Stelle zwischen 0 und 1
+    fn at(&self, u: f64, v: f64) -> u8 {
+        let i = |t: f64, n: usize| ((t * n as f64) as usize).min(n - 1);
+        self.data[i(v, self.height) * self.width + i(u, self.width)]
+    }
+}
+
+impl Serialize for Mask {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut png = Vec::new();
+        let (w, h) = (self.width as u32, self.height as u32);
+        let (color, format) = (image::ColorType::L8, image::ImageFormat::Png);
+        image::write_buffer_with_format(
+            &mut Cursor::new(&mut png),
+            &self.data,
+            w,
+            h,
+            color,
+            format,
+        )
+        .map_err(serde::ser::Error::custom)?;
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(png))
+    }
+}
+
+impl<'de> Deserialize<'de> for Mask {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let text = String::deserialize(d)?;
+        let png = base64::engine::general_purpose::STANDARD.decode(text);
+        let png = png.map_err(D::Error::custom)?;
+        let img = image::load_from_memory(&png).map_err(D::Error::custom)?;
+        let img = img.into_luma8();
+        if img.width() == 0 || img.height() == 0 {
+            return Err(D::Error::custom("leere Maske"));
+        }
+        Ok(Self {
+            width: img.width() as usize,
+            height: img.height() as usize,
+            data: img.into_raw(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum Threshold {
     #[default]
@@ -157,7 +269,7 @@ impl Default for Adjust {
 impl Adjust {
     /// Passt die Tonwerte so an, dass der Hintergrund frei bleibt und das Motiv, ob dunkel
     /// oder hell, seine Form zeigt. Zuschnitt und Drehung bleiben.
-    pub fn auto_tones(&mut self, p: &Picture) {
+    pub fn auto_tones(&mut self, p: &Picture, mask: Option<&Mask>) {
         *self = Self {
             crop: self.crop,
             turns: self.turns,
@@ -169,21 +281,29 @@ impl Adjust {
             background: 1.0,
             ..*self
         };
-        let g = process(p, &neutral, None).gray;
+        let done = process(p, &neutral, None, mask);
+        let (g, keep) = (done.full.unwrap_or(done.gray), done.keep);
+        let visible = |i: &usize| keep.as_ref().is_none_or(|k| k.data[*i] > 0.5);
         let part = |v: &[f32], share: f32| v[((v.len() - 1) as f32 * share) as usize];
         let sorted = |mut v: Vec<f32>| {
             v.sort_by(f32::total_cmp);
             v
         };
         let margin = (g.width.min(g.height) / 40).max(1);
-        let border = (0..g.data.len()).filter(|i| {
+        let border = (0..g.data.len()).filter(visible).filter(|i| {
             let (x, y) = (i % g.width, i / g.width);
             x.min(y).min(g.width - 1 - x).min(g.height - 1 - y) < margin
         });
         let border = sorted(border.map(|i| g.data[i]).collect());
+        let all = (0..g.data.len()).filter(visible);
+        let all = sorted(all.map(|i| g.data[i]).collect());
+        if all.is_empty() {
+            return;
+        }
         // Ein heller, gleichmäßiger Rand ist Papier oder Studiohintergrund.
-        let plain = part(&border, 0.5) > 0.6 && part(&border, 0.9) - part(&border, 0.1) < 0.25;
-        let all = sorted(g.data.clone());
+        let plain = !border.is_empty()
+            && part(&border, 0.5) > 0.6
+            && part(&border, 0.9) - part(&border, 0.1) < 0.25;
         self.white = if plain {
             part(&border, 0.03) - 0.04
         } else {
@@ -317,7 +437,13 @@ fn box_blur(line: &mut [f32], r: usize) {
 }
 
 pub struct Processed {
+    /// Ausgeblendetes ist weiß.
     pub gray: Gray,
+    /// Dasselbe ohne Ausblenden, nur wenn etwas ausgeblendet ist. Aus `gray` entstünden
+    /// Kanten am Rand der Maske.
+    pub full: Option<Gray>,
+    /// 0 an ausgeblendeten Stellen, sonst 1
+    pub keep: Option<Gray>,
     /// Benutzte Schwelle, falls eine aktiv ist
     pub threshold: Option<f32>,
 }
@@ -341,7 +467,27 @@ fn crop_rect(p: &Picture, a: &Adjust) -> (usize, usize, usize, usize) {
     (x, y, w, h)
 }
 
-pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>) -> Processed {
+/// Rechnet eine Stelle im bearbeiteten Bild ins Original zurück. Eingabe in Bildpunkten,
+/// Ausgabe zwischen 0 und 1.
+pub fn to_source(p: &Picture, a: &Adjust, x: f64, y: f64) -> (f64, f64) {
+    let (x0, y0, w, h) = crop_rect(p, a);
+    let (ow, oh) = output_size(p, a);
+    let x = if a.flip_h { ow as f64 - x } else { x };
+    let y = if a.flip_v { oh as f64 - y } else { y };
+    let (w, h) = (w as f64, h as f64);
+    let (sx, sy) = match a.turns % 4 {
+        0 => (x, y),
+        1 => (y, h - x),
+        2 => (w - x, h - y),
+        _ => (w - y, x),
+    };
+    (
+        (x0 as f64 + sx) / p.width as f64,
+        (y0 as f64 + sy) / p.height as f64,
+    )
+}
+
+pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>, mask: Option<&Mask>) -> Processed {
     let (x0, y0, w, h) = crop_rect(p, a);
     let (ow, oh) = output_size(p, a);
     let mut g = Gray::new(ow, oh, |x, y| {
@@ -382,6 +528,17 @@ pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>) -> Processed {
             *v = 1.0;
         }
     }
+    let painted = mask.map(|m| {
+        Gray::new(ow, oh, |x, y| {
+            let (u, v) = to_source(p, a, x as f64 + 0.5, y as f64 + 0.5);
+            f32::from(m.at(u, v))
+        })
+    });
+    if let Some(m) = &painted {
+        for (v, &m) in g.data.iter_mut().zip(&m.data) {
+            *v *= 1.0 - 0.65 * ((m - 128.0) / 127.0).max(0.0);
+        }
+    }
     let threshold = match a.threshold {
         Threshold::Off => None,
         Threshold::Otsu => Some(g.otsu()),
@@ -392,7 +549,25 @@ pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>) -> Processed {
             *v = if *v < t { 0.0 } else { 1.0 };
         }
     }
-    Processed { gray: g, threshold }
+    let hides = mask.is_some_and(Mask::hides);
+    let keep = painted.filter(|_| hides).map(|mut m| {
+        for v in &mut m.data {
+            *v = if *v < 64.0 { 0.0 } else { 1.0 };
+        }
+        m
+    });
+    let full = keep.as_ref().map(|_| g.clone());
+    if let Some(k) = &keep {
+        for (v, k) in g.data.iter_mut().zip(&k.data) {
+            *v = if *k > 0.5 { *v } else { 1.0 };
+        }
+    }
+    Processed {
+        gray: g,
+        full,
+        keep,
+        threshold,
+    }
 }
 
 #[cfg(test)]
@@ -409,7 +584,7 @@ mod tests {
     }
 
     fn values(a: Adjust) -> (usize, Vec<u8>) {
-        let g = process(&picture(), &a, None).gray;
+        let g = process(&picture(), &a, None, None).gray;
         let v = g.data.iter().map(|v| (v * 255.0).round() as u8).collect();
         (g.width, v)
     }
@@ -484,9 +659,9 @@ mod tests {
             flip_v: true,
             ..Adjust::default()
         };
-        a.auto_tones(&p);
+        a.auto_tones(&p, None);
         assert!(a.flip_v);
-        let g = process(&p, &a, None).gray;
+        let g = process(&p, &a, None, None).gray;
         assert!(g.at(5, 5) == 1.0 && g.at(95, 50) == 1.0);
         assert!(g.at(32, 50) < 0.25 && g.at(68, 50) > 0.5, "{a:?}");
     }

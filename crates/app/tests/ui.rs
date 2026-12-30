@@ -6,6 +6,7 @@ use plotter_core::geom::pt;
 use plotter_studio::{app::Stage, app::Studio, text, theme};
 use std::time::{Duration, Instant};
 
+const LOGO: &str = include_str!("../../../examples/logo.svg");
 const ROSETTE: &str = include_str!("../../../examples/rosette.svg");
 
 fn app() -> Harness<'static, Studio> {
@@ -85,6 +86,7 @@ fn ziehen_verschiebt_und_ausserhalb_blockiert() {
 #[test]
 fn loeschen_und_kaputte_datei() {
     let mut h = with_rosette();
+    h.state_mut().selected = Some(h.state().project.layers[0].id);
     h.key_press(Key::Delete);
     settle(&mut h);
     assert_eq!(h.state().project.layers.len(), 1);
@@ -191,6 +193,7 @@ fn rueckgaengig_und_wiederholen() {
     h.state_mut().project.layers[1].placement.center = start + pt(5.0, 0.0);
     h.state_mut().touch();
     settle(&mut h);
+    h.state_mut().selected = Some(h.state().project.layers[0].id);
     h.key_press(Key::Delete);
     settle(&mut h);
     assert_eq!(h.state().project.layers.len(), 1);
@@ -438,6 +441,143 @@ fn geteilte_ansicht() {
     assert_eq!(shown(&h), [Stage::Image]);
 }
 
+#[test]
+fn mehrere_ebenen() {
+    let mut h = with_rosette();
+    let centers = |h: &Harness<'_, Studio>| -> Vec<_> {
+        let all = h.state().project.layers.iter();
+        all.map(|l| l.placement.center).collect()
+    };
+    let ids: Vec<u32> = h.state().project.layers.iter().map(|l| l.id).collect();
+    assert_eq!(h.state().selection(), ids);
+    // Pfeiltaste verschiebt alles um 1 mm, mit Umschalt um 10 mm.
+    let before = centers(&h);
+    h.key_press(Key::ArrowRight);
+    h.step();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowUp);
+    settle(&mut h);
+    for (a, b) in before.iter().zip(centers(&h)) {
+        assert!((*a + pt(1.0, 10.0)).dist(b) < 1e-9, "{a:?} {b:?}");
+    }
+    // Eine Gruppe ist auch über ein einzelnes Mitglied ganz gewählt.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    h.step();
+    h.state_mut().selected = Some(ids[0]);
+    assert_eq!(h.state().selection(), ids);
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    h.step();
+    h.state_mut().selected = Some(ids[0]);
+    assert_eq!(h.state().selection(), [ids[0]]);
+    // Klick ins Leere hebt die Auswahl auf, der Rahmen wählt alles darin.
+    drag(&mut h, &[(330.0, 130.0)]);
+    assert!(h.state().selection().is_empty());
+    drag(&mut h, &[(330.0, 130.0), (600.0, 500.0), (1000.0, 740.0)]);
+    assert_eq!(h.state().selection(), ids);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::D);
+    settle(&mut h);
+    assert_eq!(h.state().project.layers.len(), 4);
+    assert_eq!(h.state().selection().len(), 2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.step();
+    h.key_press(Key::Delete);
+    settle(&mut h);
+    assert!(h.state().project.layers.is_empty());
+}
+
+#[test]
+fn pinsel_blendet_aus() {
+    use plotter_core::raster::Brush;
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    let ink = |h: &Harness<'_, Studio>| {
+        let l = &h.state().project.layers[0];
+        l.lines
+            .iter()
+            .map(|l| plotter_core::geom::length(l))
+            .sum::<f64>()
+    };
+    let before = ink(&h);
+    let center = h.state().project.layers[0].placement.center;
+    h.key_press(Key::P);
+    h.step();
+    h.state_mut().brush_size = 40.0;
+    drag(&mut h, &[(640.0, 430.0), (660.0, 440.0), (700.0, 440.0)]);
+    let l = &h.state().project.layers[0];
+    assert!(l.image.as_ref().unwrap().mask.is_some());
+    assert_eq!(l.placement.center, center);
+    let hidden = ink(&h);
+    assert!(hidden < before * 0.95, "{before} {hidden}");
+    // Verdichten zeichnet mehr als ohne Pinsel.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert!(
+        h.state().project.layers[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .mask
+            .is_none()
+    );
+    h.state_mut().brush = Brush::Dense;
+    drag(&mut h, &[(640.0, 430.0), (660.0, 440.0), (700.0, 440.0)]);
+    assert!(ink(&h) > before, "{before} {}", ink(&h));
+}
+
+#[test]
+fn rest_testlauf_und_springen() {
+    let mut h = with_rosette();
+    h.state_mut().project.probe = true;
+    h.state_mut().touch();
+    h.state_mut().set_stage(Stage::Preview);
+    settle(&mut h);
+    let e = h.state().current_export().unwrap();
+    assert!(!e.report.blocked(), "{:?}", e.report.issues);
+    assert!(e.gcode.contains("M0 Testlauf"));
+    let (total, strokes) = (e.trace.total_time(), e.trace.strokes.len());
+    assert!(h.state().rest().is_none());
+    h.state_mut().player.time = Some(total * 0.6);
+    let rest = h.state().rest().unwrap();
+    assert!(!rest.report.blocked(), "{:?}", rest.report.issues);
+    assert!(rest.trace.strokes.len() < strokes && !rest.trace.strokes.is_empty());
+    // Klick auf die Zeichnung springt zu dem Strich.
+    h.state_mut().player.time = None;
+    for x in (560..720).step_by(4) {
+        drag(&mut h, &[(x as f32, 430.0)]);
+        if h.state().player.time.is_some() {
+            return;
+        }
+    }
+    panic!("kein Strich getroffen");
+}
+
+#[test]
+fn vorlagen_und_flaechen() {
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    h.state_mut().set_stage(Stage::Lines);
+    settle(&mut h);
+    let before = h.state().project.layers[0].image.as_ref().unwrap().method;
+    h.get_by_label(text::PRESET_ADD).click();
+    h.run_steps(3);
+    h.event(egui::Event::Text("Meine".into()));
+    h.step();
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().presets.len(), 1);
+    assert_eq!(h.state().presets[0].name, "Meine");
+    assert_eq!(h.state().presets[0].method, before);
+
+    let mut h = app();
+    h.event(egui::Event::Paste(LOGO.into()));
+    settle(&mut h);
+    let s = h.state();
+    let filled = s.project.layers.iter().filter(|l| l.fill.is_some());
+    assert_eq!(filled.count(), 3);
+    assert!(!s.current_export().unwrap().report.blocked());
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -527,6 +667,36 @@ fn bildschirmfotos() {
     h.run_steps(110);
     h.get_by_label(text::PAUSE).click();
     shot(&mut h, "simulation.png");
+    let mut h = app();
+    for (name, color) in &text::PEN_COLORS[..3] {
+        h.state_mut().project.add_pen((*name).into(), *color);
+    }
+    h.event(egui::Event::Paste(LOGO.into()));
+    settle(&mut h);
+    shot(&mut h, "auswahl.png");
+    h.state_mut().set_stage(Stage::Lines);
+    h.state_mut().selected = Some(h.state().project.layers[0].id);
+    shot(&mut h, "flaechen.png");
+    h.state_mut().project.marks = true;
+    h.state_mut().project.probe = true;
+    h.state_mut().touch();
+    h.state_mut().set_stage(Stage::Preview);
+    settle(&mut h);
+    let total = h.state().current_export().unwrap().trace.total_time();
+    h.state_mut().player.time = Some(total * 0.5);
+    shot(&mut h, "fortsetzen.png");
+    h.state_mut().set_stage(Stage::Export);
+    shot(&mut h, "export2.png");
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    h.state_mut().set_stage(Stage::Lines);
+    h.key_press(Key::P);
+    h.step();
+    h.state_mut().brush_size = 25.0;
+    drag(&mut h, &[(600.0, 380.0), (640.0, 430.0), (700.0, 440.0)]);
+    h.hover_at(pos2(740.0, 400.0));
+    shot(&mut h, "pinsel.png");
     let mut h = app();
     h.state_mut().set_stage(Stage::Calibrate);
     shot(&mut h, "einmessen.png");

@@ -12,10 +12,10 @@ use eframe::egui::{
 use plotter_core::doc::{Generated, ImageSource, Layer, Project};
 use plotter_core::font::Text;
 use plotter_core::gcode::{self, Export};
-use plotter_core::geom::{Point, Polyline, Rect, bounds, pt};
-use plotter_core::method::Control;
+use plotter_core::geom::{Point, Polyline, Rect, pt};
+use plotter_core::method::{Control, Preset};
 use plotter_core::profile::Profile;
-use plotter_core::raster::Picture;
+use plotter_core::raster::{Brush, Picture};
 use plotter_core::store;
 use plotter_core::svg::SvgImport;
 use std::collections::HashMap;
@@ -58,6 +58,8 @@ pub enum Tool {
     Rectangle,
     Ellipse,
     Text,
+    /// Blendet Bildteile aus oder verdichtet sie
+    Brush,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +89,18 @@ const GRACE: Duration = Duration::from_millis(250);
 pub struct Studio {
     pub project: Project,
     pub stage: Stage,
+    /// Hauptauswahl. Ihre Einstellungen zeigen die Leisten.
     pub selected: Option<u32>,
+    /// Weitere gewählte Ebenen. Gilt nur, solange die Hauptauswahl dieselbe ist.
+    also: (Option<u32>, Vec<u32>),
+    /// Beim Ausrichten zählt der Umriss der Auswahl statt des Blatts.
+    pub(crate) align_to_selection: bool,
+    pub brush: Brush,
+    /// Durchmesser in mm
+    pub brush_size: f64,
+    pub presets: Vec<Preset>,
+    /// Name der Vorlage, die gerade gespeichert wird
+    pub(crate) preset_name: Option<String>,
     pub(crate) view: View,
     /// Felder der geteilten Ansicht. Das aktive steht in `stage` und `view`.
     pub(crate) panes: Vec<Pane>,
@@ -122,7 +135,7 @@ pub struct Studio {
     export: Option<(u64, Box<Export>)>,
     /// Laufende Berechnung und der Stand, zu dem sie gehört
     exporting: Option<(u64, Control)>,
-    pub(crate) player: Player,
+    pub player: Player,
     pub(crate) name: String,
     pub calibration: Calibration,
     /// Ordner für Einstellungen. Ohne ihn wird nichts gemerkt.
@@ -137,6 +150,12 @@ impl Default for Studio {
             project: Project::default(),
             stage: Stage::Image,
             selected: None,
+            also: (None, Vec::new()),
+            align_to_selection: false,
+            brush: Brush::default(),
+            brush_size: 12.0,
+            presets: Vec::new(),
+            preset_name: None,
             view: View::default(),
             panes: vec![Pane::default()],
             active: 0,
@@ -230,11 +249,29 @@ impl Studio {
             }
         }
         app.refresh_profiles();
+        if let Some(path) = app.preset_path() {
+            match store::load_presets(&path) {
+                Ok(p) => app.presets = p,
+                Err(e) => app.error(text::load_error(text::PRESETS, &e)),
+            }
+        }
         app
     }
 
     fn current_profile_path(&self) -> Option<PathBuf> {
         Some(self.config.as_ref()?.join("aktuelles-profil.json"))
+    }
+
+    fn preset_path(&self) -> Option<PathBuf> {
+        Some(self.config.as_ref()?.join("verfahren.json"))
+    }
+
+    pub(crate) fn store_presets(&mut self) {
+        if let Some(path) = self.preset_path()
+            && let Err(e) = store::save_presets(&path, &self.presets)
+        {
+            self.error(text::save_failed(&e.to_string()));
+        }
     }
 
     fn profile_dir(&self) -> Option<PathBuf> {
@@ -418,7 +455,7 @@ impl Studio {
                 baked |= l.bake_scale();
             }
         }
-        if baked {
+        if self.project.fit_pens() || baked {
             self.touch();
         }
         let ids: Vec<u32> = self.project.layers.iter().map(|l| l.id).collect();
@@ -489,10 +526,142 @@ impl Studio {
         }
     }
 
-    pub(crate) fn duplicate(&mut self) {
-        if let Some(id) = self.selected.and_then(|id| self.project.duplicate(id)) {
-            self.selected = Some(id);
+    /// Alle gewählten Ebenen samt ihren Gruppen, von unten nach oben.
+    pub fn selection(&self) -> Vec<u32> {
+        let picked = |id: u32| {
+            self.selected == Some(id) || (self.also.0 == self.selected && self.also.1.contains(&id))
+        };
+        let layers = &self.project.layers;
+        let on = layers.iter().filter(|l| picked(l.id));
+        let groups: Vec<u32> = on.filter_map(|l| l.group).collect();
+        let all = layers
+            .iter()
+            .filter(|l| picked(l.id) || l.group.is_some_and(|g| groups.contains(&g)));
+        all.map(|l| l.id).collect()
+    }
+
+    /// Gewählte Ebenen, die sich ändern lassen
+    pub(crate) fn movable(&self) -> Vec<u32> {
+        let ids = self.selection();
+        let free = self.project.layers.iter().filter(|l| !l.locked);
+        free.map(|l| l.id).filter(|id| ids.contains(id)).collect()
+    }
+
+    pub fn select_all(&mut self, ids: Vec<u32>) {
+        self.selected = ids.last().copied();
+        self.also = (self.selected, ids);
+    }
+
+    /// Nimmt eine Ebene samt Gruppe in die Auswahl auf oder heraus.
+    pub(crate) fn toggle_selected(&mut self, id: u32) {
+        let mut ids = self.selection();
+        let group = self.project.layers.iter().find(|l| l.id == id);
+        let group = group.and_then(|l| l.group);
+        let same = |i: &u32| {
+            let l = self.project.layers.iter().find(|l| l.id == *i);
+            *i == id || (group.is_some() && l.is_some_and(|l| l.group == group))
+        };
+        if ids.contains(&id) {
+            ids.retain(|i| !same(i));
+        } else {
+            ids.push(id);
+        }
+        self.select_all(ids);
+    }
+
+    fn layers_of<'a>(&'a mut self, ids: &'a [u32]) -> impl Iterator<Item = &'a mut Layer> {
+        let all = self.project.layers.iter_mut();
+        all.filter(|l| ids.contains(&l.id))
+    }
+
+    /// Umriss mehrerer Ebenen
+    pub(crate) fn bounds_of(&self, ids: &[u32]) -> Option<Rect> {
+        let all = self.project.layers.iter().filter(|l| ids.contains(&l.id));
+        let boxes = all.filter_map(Layer::placed_bounds);
+        boxes.reduce(|a, b| a.union(&b))
+    }
+
+    pub(crate) fn move_by(&mut self, ids: &[u32], d: Point) {
+        for l in self.layers_of(ids) {
+            l.placement.center = l.placement.center + d;
+        }
+        self.touch();
+    }
+
+    /// Vergrößert um einen gemeinsamen Mittelpunkt.
+    pub(crate) fn scale_by(&mut self, ids: &[u32], center: Point, k: f64) {
+        if !(k.is_finite() && k > 0.0) {
+            return;
+        }
+        for l in self.layers_of(ids) {
+            l.placement.center = center + (l.placement.center - center) * k;
+            l.placement.scale = l.placement.scale * k;
+        }
+        self.touch();
+    }
+
+    /// Am Blatt wandert die Auswahl als Ganzes, sonst jede Ebene für sich.
+    pub(crate) fn align_selection(&mut self, vertical: bool, at: usize) {
+        let ids = self.movable();
+        let Some(b) = self.bounds_of(&ids) else {
+            return;
+        };
+        if self.align_to_selection && ids.len() > 1 {
+            self.layers_of(&ids).for_each(|l| l.align(&b, vertical, at));
             self.touch();
+        } else {
+            let to = self.project.paper.rect();
+            let d = [to.min - b.min, to.center() - b.center(), to.max - b.max];
+            let d = if vertical {
+                pt(0.0, d[2 - at.min(2)].y)
+            } else {
+                pt(d[at.min(2)].x, 0.0)
+            };
+            self.move_by(&ids, d);
+        }
+    }
+
+    pub(crate) fn select_everything(&mut self) {
+        let free = self.project.layers.iter();
+        let free = free.filter(|l| l.visible && !l.locked);
+        self.select_all(free.map(|l| l.id).collect());
+    }
+
+    pub fn group(&mut self, on: bool) {
+        let ids = self.selection();
+        if ids.len() > 1 {
+            self.project.set_group(&ids, on);
+            self.select_all(ids);
+            self.touch();
+        }
+    }
+
+    pub(crate) fn duplicate(&mut self) {
+        let new = self.project.duplicate(&self.selection());
+        if !new.is_empty() {
+            self.select_all(new);
+            self.touch();
+        }
+    }
+
+    pub(crate) fn delete_selection(&mut self) {
+        let ids = self.movable();
+        if !ids.is_empty() {
+            self.project.layers.retain(|l| !ids.contains(&l.id));
+            self.selected = self.selected.filter(|s| !ids.contains(s));
+            self.touch();
+        }
+    }
+
+    /// Wechselt das Werkzeug. Der Pinsel braucht ein Bild und nimmt notfalls das oberste.
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        if tool == Tool::Brush && self.selected_layer().is_none_or(|l| l.image.is_none()) {
+            let mut top = self.project.layers.iter().rev();
+            let image = top.find(|l| l.image.is_some() && l.visible && !l.locked);
+            if let Some(id) = image.map(|l| l.id) {
+                self.selected = Some(id);
+            }
         }
     }
 
@@ -561,35 +730,17 @@ impl Studio {
         self.project.layers.iter_mut().find(|l| l.id == id)
     }
 
-    pub(crate) fn delete_layer(&mut self, id: u32) {
-        self.project.layers.retain(|l| l.id != id);
-        if self.selected == Some(id) {
-            self.selected = None;
-        }
-        self.touch();
-    }
-
     /// Bereich, in den neue Objekte eingepasst werden.
     pub(crate) fn usable(&self) -> Rect {
-        let (a, p) = (
-            self.project.profile.drawing_area(),
-            self.project.paper.rect(),
-        );
-        let r = Rect::new(
-            a.min.x.max(p.min.x),
-            a.min.y.max(p.min.y),
-            a.max.x.min(p.max.x),
-            a.max.y.min(p.max.y),
-        );
-        if r.width() > 1.0 && r.height() > 1.0 {
-            r
-        } else {
-            a
-        }
+        self.project.usable()
     }
 
     pub fn add_import(&mut self, name: &str, import: SvgImport) {
-        let all = import.groups.iter().filter_map(|g| bounds(&g.lines));
+        let all = import.groups.iter().filter_map(|g| {
+            let own = g.areas.iter().filter(|a| a.own);
+            let area = own.flat_map(|a| a.rings.iter()).flatten();
+            Rect::around(g.lines.iter().flatten().chain(area).copied())
+        });
         let Some(b) = all.reduce(|a, b| a.union(&b)) else {
             return;
         };
@@ -601,23 +752,29 @@ impl Studio {
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s).to_string();
         let several = import.groups.len() > 1;
         let mut count = 0;
+        let mut new = Vec::new();
         for g in import.groups {
-            count += g.lines.len();
             let id = self.project.next_layer_id();
             let [r, gr, bl] = g.color;
             let label = if several {
-                format!("{stem} #{r:02x}{gr:02x}{bl:02x}")
+                format!("#{r:02x}{gr:02x}{bl:02x} {stem}")
             } else {
                 stem.clone()
             };
-            let mut layer =
-                Layer::from_lines(id, label, self.project.nearest_pen(g.color), g.lines);
+            let pen = self.project.nearest_pen(g.color);
+            let pen = self.project.pens.iter().find(|p| p.id == pen);
+            let pen = pen.cloned().unwrap_or_default();
+            let mut layer = Layer::from_vector(id, label, &pen, g.color, g.lines, g.areas);
             let c = layer.placement.center;
             layer.placement.center = target.center() + (c - b.center()) * k;
             layer.placement.scale = pt(k, k);
+            layer.fit_pen(pen.width);
+            count += layer.lines.len();
             self.project.layers.push(layer);
-            self.selected = Some(id);
+            new.push(id);
         }
+        // Alle Farben einer Datei gehören zusammen und bleiben beim Verschieben deckungsgleich.
+        self.select_all(new);
         self.name = stem;
         let mut msg = text::imported(name, count);
         if k < 1.0 {
@@ -643,17 +800,57 @@ impl Studio {
             }
             return;
         }
-        let content = GcodeFile {
-            text: e.gcode.clone(),
-            seconds: e.trace.total_time(),
-            binary: self.project.profile.binary,
-        };
         let name = if self.stage == Stage::Calibrate {
             text::calibration_file(self.calibration.step).to_string()
         } else {
             self.name.clone()
         };
-        self.jobs.save(ctx, name, content);
+        let file = self.gcode_file(e);
+        self.jobs.save(ctx, name, file);
+    }
+
+    fn gcode_file(&self, e: &Export) -> GcodeFile {
+        let p = &self.project;
+        let sheet = if self.stage == Stage::Calibrate {
+            p.profile.bed()
+        } else {
+            p.paper.rect()
+        };
+        GcodeFile {
+            text: e.gcode.clone(),
+            seconds: e.trace.total_time(),
+            binary: p.profile.binary,
+            thumbs: gcode::thumb::render(&e.trace.strokes, &e.pens, sheet),
+        }
+    }
+
+    /// Was ab der gewählten Stelle der Zeitleiste noch fehlt, als fertige Datei
+    pub fn rest(&self) -> Option<Export> {
+        let (e, time) = self.current_export().zip(self.player.time)?;
+        let p = &self.project;
+        gcode::export_rest(&p.profile, e, time, &p.plan(), &now())
+    }
+
+    pub(crate) fn save_rest(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.rest() else {
+            self.error(text::NOTHING_LEFT.into());
+            return;
+        };
+        if e.report.blocked() {
+            self.error(text::blocked(e.report.errors().count()));
+            return;
+        }
+        let file = self.gcode_file(&e);
+        self.jobs
+            .save(ctx, format!("{}-{}", self.name, text::REST), file);
+    }
+
+    /// Springt in der Zeitleiste zu dem Strich an dieser Stelle.
+    pub(crate) fn seek(&mut self, at: Point, reach: f64) {
+        let time = self.last_export().and_then(|e| e.trace.time_at(at, reach));
+        if time.is_some() {
+            (self.player.time, self.player.playing) = (time, false);
+        }
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
@@ -731,14 +928,9 @@ impl Studio {
             match calibration {
                 // Testdateien bleiben, wie sie sind, und müssen nicht aufs Blatt passen.
                 Some(c) => Ok(gcode::export(p, &c.jobs(&project), None, &date)),
-                None => gcode::export_optimized(
-                    p,
-                    project.jobs(),
-                    &project.optimize,
-                    Some(project.paper.rect()),
-                    &date,
-                    &control,
-                ),
+                None => {
+                    gcode::export_optimized(p, project.jobs(), &project.plan(), &date, &control)
+                }
             }
         });
     }
@@ -807,6 +999,35 @@ impl Studio {
         if hit(Modifiers::COMMAND, Key::D) {
             self.duplicate();
         }
+        if hit(Modifiers::COMMAND, Key::A) {
+            self.select_everything();
+        }
+        if hit(shift, Key::G) {
+            self.group(false);
+        }
+        if hit(Modifiers::COMMAND, Key::G) {
+            self.group(true);
+        }
+        if self.stage.edits() {
+            let far = |k| hit(Modifiers::SHIFT, k);
+            let near = |k| hit(Modifiers::NONE, k);
+            let mut d = pt(0.0, 0.0);
+            for (key, way) in [
+                (Key::ArrowLeft, pt(-1.0, 0.0)),
+                (Key::ArrowRight, pt(1.0, 0.0)),
+                (Key::ArrowUp, pt(0.0, 1.0)),
+                (Key::ArrowDown, pt(0.0, -1.0)),
+            ] {
+                if far(key) {
+                    d = d + way * 10.0;
+                } else if near(key) {
+                    d = d + way;
+                }
+            }
+            if d != pt(0.0, 0.0) {
+                self.move_by(&self.movable(), d);
+            }
+        }
         if hit(Modifiers::COMMAND, Key::E) {
             self.save_gcode(ctx);
         }
@@ -823,16 +1044,14 @@ impl Studio {
         if self.stage.edits() {
             for (tool, _, key) in text::TOOLS {
                 if hit(Modifiers::NONE, key) {
-                    self.tool = tool;
+                    self.set_tool(tool);
                 }
             }
         }
         if (hit(Modifiers::NONE, Key::Delete) || hit(Modifiers::NONE, Key::Backspace))
             && self.stage.edits()
-            && self.selected_layer().is_some_and(|l| !l.locked)
-            && let Some(id) = self.selected
         {
-            self.delete_layer(id);
+            self.delete_selection();
         }
     }
 

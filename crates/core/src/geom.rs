@@ -140,6 +140,16 @@ impl Default for Placement {
 }
 
 impl Placement {
+    /// Umkehrung von [`Self::apply`]
+    pub fn invert(&self, p: Point) -> Point {
+        let (s, c) = self.rotation.to_radians().sin_cos();
+        let q = p - self.center;
+        let safe = |v: f64| if v.abs() < 1e-9 { 1e-9 } else { v };
+        pt(
+            (q.x * c + q.y * s) / safe(self.scale.x),
+            (q.y * c - q.x * s) / safe(self.scale.y),
+        )
+    }
     pub fn apply(&self, p: Point) -> Point {
         let (s, c) = self.rotation.to_radians().sin_cos();
         let q = pt(p.x * self.scale.x, p.y * self.scale.y);

@@ -6,14 +6,28 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Sense, Shape,
     Stroke, StrokeKind, pos2, vec2,
 };
-use plotter_core::gcode::coords::nozzle_to_pen;
+use plotter_core::doc::snap;
 use plotter_core::geom::{Point, Polyline, Rect, pt};
+use plotter_core::raster::Brush;
 use plotter_core::shape;
 
-#[derive(Debug, Clone, Copy)]
+/// Laufendes Ziehen. Gerechnet wird immer vom Anfang aus, damit sich nichts aufsummiert.
+#[derive(Debug, Clone)]
 enum Drag {
-    Move { grab: Point },
-    Scale { start: Point, size: f64 },
+    Move {
+        grab: Point,
+        bounds: Rect,
+        ids: Vec<u32>,
+        moved: Point,
+    },
+    Scale {
+        center: Point,
+        size: f64,
+        ids: Vec<u32>,
+        done: f64,
+    },
+    /// Auswahlrahmen
+    Band { start: Point },
 }
 
 pub struct View {
@@ -189,6 +203,12 @@ fn pane(app: &mut Studio, ui: &mut egui::Ui) -> egui::Response {
     if app.stage.edits() {
         edit(app, ui, &response, &painter, map);
     } else {
+        if app.stage == Stage::Preview
+            && response.clicked()
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            app.seek(map.point(p), 8.0 / map.zoom);
+        }
         preview(app, &painter, map);
     }
     rulers(&painter, map, response.rect, response.hover_pos());
@@ -470,12 +490,23 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
     }
 
     let area = app.project.profile.drawing_area();
-    let selected = app.selected;
-    let bounds = app
-        .selected_layer()
-        .filter(|l| l.visible)
-        .and_then(|l| l.placed_bounds().map(|b| (b, l.locked)));
-    let handles = bounds.and_then(|(b, locked)| {
+    let ids = app.selection();
+    let free = app.movable();
+    // Mehrere Ebenen: jede dünn umrandet, dazu der gemeinsame Rahmen
+    if ids.len() > 1 {
+        let thin = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5));
+        for id in &ids {
+            if let Some(b) = app.bounds_of(&[*id]) {
+                painter.rect_stroke(map.rect(&b), 0.0, thin, StrokeKind::Outside);
+            }
+        }
+    }
+    let shown = app.project.layers.iter().any(|l| {
+        let on = ids.contains(&l.id);
+        on && l.visible
+    });
+    let bounds = app.bounds_of(&ids).filter(|_| shown);
+    let handles = bounds.and_then(|b| {
         let color = if area.contains_rect(&b, 0.001) {
             theme::ACCENT
         } else {
@@ -483,7 +514,7 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
         };
         let px = map.rect(&b);
         painter.rect_stroke(px, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
-        if locked {
+        if free.is_empty() || app.tool == Tool::Brush {
             return None;
         }
         for c in corners(px) {
@@ -491,18 +522,22 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
             painter.rect_filled(square, 0.0, Color32::WHITE);
             painter.rect_stroke(square, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
         }
-        Some((px, b.center()))
+        Some(px)
     });
 
+    if app.tool == Tool::Brush {
+        paint(app, ui, r, painter, map);
+        return;
+    }
     if app.tool != Tool::Select {
         draw(app, ui, r, painter, map);
         return;
     }
 
     let near_handle =
-        |p: Pos2| handles.is_some_and(|(px, _)| corners(px).iter().any(|c| c.distance(p) < 9.0));
+        |p: Pos2| handles.is_some_and(|px| corners(px).iter().any(|c| c.distance(p) < 9.0));
     if let Some(p) = r.hover_pos()
-        && let Some((px, _)) = handles
+        && let Some(px) = handles
         && near_handle(p)
     {
         let d = p - px.center();
@@ -522,53 +557,173 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
         let mut top = items.iter().rev();
         top.find(|i| !i.locked && i.hit(q, map.zoom)).map(|i| i.id)
     };
+    let more = ui.input(|i| i.modifiers.command || i.modifiers.shift);
     if r.clicked()
         && let Some(p) = r.interact_pointer_pos()
     {
-        app.selected = find(p);
+        match (find(p), more) {
+            (Some(id), true) => app.toggle_selected(id),
+            (None, true) => {}
+            (id, false) => app.selected = id,
+        }
     }
     if r.drag_started_by(PointerButton::Primary)
         && let Some(p) = ui.input(|i| i.pointer.press_origin())
     {
+        let q = map.point(p);
         if near_handle(p)
-            && let Some((_, center)) = handles
+            && let Some(b) = app.bounds_of(&free)
         {
-            let start = app.selected_layer().map(|l| l.placement.scale);
-            app.view.drag = start.map(|start| Drag::Scale {
-                start,
-                size: map.point(p).dist(center).max(0.01),
+            app.view.drag = Some(Drag::Scale {
+                center: b.center(),
+                size: q.dist(b.center()).max(0.01),
+                ids: free,
+                done: 1.0,
             });
         } else {
-            let inside = handles.is_some_and(|(px, _)| px.contains(p));
-            app.selected = if inside { selected } else { find(p) };
-            let q = map.point(p);
-            let layer = app.selected_layer().filter(|l| !l.locked);
-            app.view.drag = layer.map(|l| Drag::Move {
-                grab: q - l.placement.center,
-            });
+            let inside = !more && handles.is_some_and(|px| px.contains(p));
+            let hit = find(p);
+            match (inside, hit, more) {
+                (true, ..) | (_, None, true) => {}
+                (_, Some(id), true) if !ids.contains(&id) => app.toggle_selected(id),
+                (_, Some(_), true) => {}
+                (_, id, false) => app.selected = id,
+            }
+            let ids = app.movable();
+            let bounds = app.bounds_of(&ids);
+            app.view.drag = match bounds.filter(|_| inside || hit.is_some()) {
+                Some(bounds) => Some(Drag::Move {
+                    grab: q,
+                    bounds,
+                    ids,
+                    moved: pt(0.0, 0.0),
+                }),
+                None => Some(Drag::Band { start: q }),
+            };
         }
     }
-    let snap = (app.snap.then(|| app.project.paper.rect()), app.grid);
-    if r.dragged_by(PointerButton::Primary)
-        && let (Some(drag), Some(p)) = (app.view.drag, r.interact_pointer_pos())
-        && let Some(l) = app.selected_layer()
-    {
+    let mut drag = app.view.drag.take();
+    if let (Some(drag), Some(p)) = (&mut drag, r.interact_pointer_pos()) {
         let q = map.point(p);
         match drag {
-            Drag::Move { grab } => {
-                l.placement.center = q - grab;
-                l.snap(snap.0.as_ref(), snap.1, 6.0 / map.zoom);
+            Drag::Move {
+                grab,
+                bounds,
+                ids,
+                moved,
+            } if r.dragged_by(PointerButton::Primary) => {
+                let mut to = q - *grab;
+                let b = Rect {
+                    min: bounds.min + to,
+                    max: bounds.max + to,
+                };
+                let sheet = app.snap.then(|| app.project.paper.rect());
+                to = to + snap(&b, sheet.as_ref(), app.grid, 6.0 / map.zoom);
+                app.move_by(ids, to - *moved);
+                *moved = to;
             }
-            Drag::Scale { start, size } => {
-                let center = l.placed_bounds().map_or(l.placement.center, |b| b.center());
-                l.placement.scale = start * (q.dist(center) / size).max(0.001);
+            Drag::Scale {
+                center,
+                size,
+                ids,
+                done,
+            } if r.dragged_by(PointerButton::Primary) => {
+                let k = (q.dist(*center) / *size).max(0.001);
+                app.scale_by(ids, *center, k / *done);
+                *done = k;
+            }
+            Drag::Band { start } => {
+                let band = Rect::around([*start, q]).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+                let px = map.rect(&band);
+                painter.rect_filled(px, 0.0, theme::ACCENT.gamma_multiply(0.12));
+                let edge = Stroke::new(1.0, theme::ACCENT);
+                painter.rect_stroke(px, 0.0, edge, StrokeKind::Inside);
+                if r.drag_stopped() {
+                    let inside = app.project.layers.iter().filter(|l| {
+                        let b = l.placed_bounds();
+                        l.visible && !l.locked && b.is_some_and(|b| band.contains_rect(&b, 0.0))
+                    });
+                    let mut found: Vec<u32> = inside.map(|l| l.id).collect();
+                    if more {
+                        found.extend(app.selection());
+                    }
+                    app.select_all(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    app.view.drag = drag.filter(|_| !r.drag_stopped());
+}
+
+/// Pinsel: blendet Teile eines Bildes aus oder lässt sie dichter zeichnen.
+fn paint(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, map: Map) {
+    let ready = app
+        .selected_layer()
+        .is_some_and(|l| l.image.is_some() && l.visible && !l.locked);
+    if !ready {
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+        }
+        return;
+    }
+    if ui.input(|i| i.key_down(Key::Space)) {
+        app.draft.clear();
+        return;
+    }
+    let color = match app.brush {
+        Brush::Hide => theme::ERROR,
+        Brush::Dense => theme::ACCENT,
+        Brush::Restore => theme::OK,
+    };
+    let radius = app.brush_size / 2.0;
+    let px = (radius * map.zoom) as f32;
+    if let Some(p) = r.hover_pos() {
+        ui.ctx().set_cursor_icon(CursorIcon::None);
+        painter.circle_stroke(
+            p,
+            px + 1.0,
+            Stroke::new(1.0, Color32::from_black_alpha(120)),
+        );
+        painter.circle_stroke(p, px, Stroke::new(1.5, color));
+    }
+    if r.drag_started_by(PointerButton::Primary)
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        app.draft = vec![map.point(p)];
+    }
+    if r.dragged_by(PointerButton::Primary) {
+        app.draft.extend(pointer_path(ui, map));
+    } else if r.clicked()
+        && let Some(p) = r.interact_pointer_pos()
+    {
+        app.draft = vec![map.point(p)];
+    }
+    let stroke = Stroke::new(2.0 * px, color.gamma_multiply(0.35));
+    polyline(painter, map, &app.draft, stroke);
+    if (r.drag_stopped() || r.clicked()) && !app.draft.is_empty() {
+        let path = std::mem::take(&mut app.draft);
+        let brush = app.brush;
+        if let Some(l) = app.selected_layer() {
+            let place = l.placement;
+            let path: Vec<Point> = path.into_iter().map(|p| place.invert(p)).collect();
+            if let Some(image) = &mut l.image {
+                image.paint(&path, radius / place.scale.x.abs().max(1e-6), brush);
             }
         }
         app.touch();
     }
-    if r.drag_stopped() {
-        app.view.drag = None;
-    }
+}
+
+/// Alle Zwischenpunkte der Maus seit dem letzten Bild, nicht nur der letzte
+fn pointer_path(ui: &egui::Ui, map: Map) -> Vec<Point> {
+    ui.input(|i| {
+        let all = i.events.iter().filter_map(|e| match e {
+            egui::Event::PointerMoved(p) => Some(map.point(*p)),
+            _ => None,
+        });
+        all.collect()
+    })
 }
 
 /// Rückt einen Punkt an Blattkanten, Blattmitte oder aufs Raster.
@@ -627,15 +782,7 @@ fn draw(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
         && let Some(p) = r.interact_pointer_pos()
     {
         if free {
-            // Alle Zwischenpunkte, nicht nur einer je Bild
-            let moved = ui.input(|i| {
-                let all = i.events.iter().filter_map(|e| match e {
-                    egui::Event::PointerMoved(p) => Some(map.point(*p)),
-                    _ => None,
-                });
-                all.collect::<Vec<_>>()
-            });
-            app.draft.extend(moved);
+            app.draft.extend(pointer_path(ui, map));
         } else {
             let p = snap_point(app, map.point(p), reach);
             let p = match (ui.input(|i| i.modifiers.shift), tool) {
@@ -690,8 +837,7 @@ fn preview(app: &Studio, painter: &Painter, map: Map) {
     let until = app.player.time.filter(|_| app.stage == Stage::Preview);
     let end = until.unwrap_or(f64::INFINITY);
     let here = until.and_then(|t| e.trace.position(t));
-    let offset = app.project.profile.offset;
-    let pen_at = here.map(|p| nozzle_to_pen(pt(p.x, p.y), offset));
+    let pen_at = until.and_then(|t| e.trace.pen_position(t));
     for s in &e.trace.strokes {
         let done = s.times.partition_point(|&t| t <= end);
         if done == 0 {

@@ -144,13 +144,15 @@ impl<'a> CheckContext<'a> {
     pub fn for_jobs(profile: &'a Profile, jobs: &'a [PenJob], paper: Option<Rect>) -> Self {
         Self {
             profile,
-            pen_z: jobs
-                .iter()
-                .map(|j| PenZ::new(profile, j.pen.z_offset))
-                .collect(),
+            pen_z: jobs.iter().map(|j| PenZ::new(profile, &j.pen)).collect(),
             planned: jobs.iter().collect(),
             paper,
         }
+    }
+
+    /// Fährt der erste Stift vorab den Umriss ab?
+    pub fn probe(&self) -> bool {
+        self.planned.first().is_some_and(|j| j.probe.is_some())
     }
 }
 
@@ -193,7 +195,9 @@ fn check_settings(ctx: &CheckContext, r: &mut Report) {
         p.change_z,
     ];
     let area = p.drawing_area();
+    let pens = ctx.pen_z.iter().map(|z| z.offset);
     if numbers.iter().any(|v| !v.is_finite())
+        || pens.into_iter().any(|o| !o.is_finite())
         || p.press < 0.0
         || area.width() <= 0.0
         || area.height() <= 0.0
@@ -210,7 +214,7 @@ fn check_settings(ctx: &CheckContext, r: &mut Report) {
 }
 
 fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &mut Report) {
-    let expected_pauses = ctx.planned.len() + 1;
+    let expected_pauses = ctx.planned.len() + 1 + usize::from(ctx.probe());
     let first_move = trace.moves.first().map_or(usize::MAX, |m| m.command);
     let (mut model, mut hotend_off, mut bed_off) = (false, false, false);
     let (mut absolute, mut homed, mut timeout_off) = (false, false, false);
@@ -375,8 +379,11 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
     let line = Some(m.line);
     let count = |r: &Report| r.errors().map(|i| i.more + 1).sum::<usize>();
     let before = count(r);
+    // Vor dem ersten Hinweis steckt keine Kassette, der erste Stift gilt trotzdem als Maß.
+    let index = m.pauses.saturating_sub(1).min(ctx.pen_z.len() - 1);
+    let z = ctx.pen_z[index];
     let to = pt(m.to.x, m.to.y);
-    let pen = nozzle_to_pen(to, p.offset);
+    let pen = nozzle_to_pen(to, z.offset);
     let at = Some(pen).filter(|p| p.is_finite());
 
     if !(m.feed > 0.0 && m.feed <= MAX_FEED + EPS) {
@@ -391,7 +398,7 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
         if to.is_finite() && !p.nozzle_area().contains(to, EPS) {
             r.add(IssueKind::NozzleOutside { x: to.x, y: to.y }, line, at);
         }
-        if to.is_finite() && !p.drawing_area().contains(pen, EPS) {
+        if to.is_finite() && !p.area_for(z.offset).contains(pen, EPS) {
             r.add(IssueKind::PenOutside { x: pen.x, y: pen.y }, line, at);
         }
         if m.moves_z() {
@@ -399,9 +406,6 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
         }
     }
 
-    // Vor dem ersten Hinweis steckt keine Kassette, der erste Stift gilt trotzdem als Maß.
-    let index = m.pauses.saturating_sub(1).min(ctx.pen_z.len() - 1);
-    let z = ctx.pen_z[index];
     let low = if m.from.z.is_nan() {
         m.to.z
     } else {
@@ -433,7 +437,7 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
     if count(r) > before
         && let Some(pen) = at
     {
-        let from = nozzle_to_pen(pt(m.from.x, m.from.y), p.offset);
+        let from = nozzle_to_pen(pt(m.from.x, m.from.y), z.offset);
         r.marks
             .push((if from.is_finite() { from } else { pen }, pen));
     }

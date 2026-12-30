@@ -4,7 +4,6 @@ use crate::geom::{Point, Polyline, Rect, length};
 use crate::method::{Cancelled, Control, simplify};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,7 +37,6 @@ pub fn optimize(
     mut lines: Vec<Polyline>,
     s: &Settings,
     home: Point,
-    limit: Duration,
     ctl: &Control,
 ) -> Result<Vec<Polyline>, Cancelled> {
     // Unbrauchbare Koordinaten soll die Prüfung melden, nicht diese Stelle verschlucken.
@@ -61,17 +59,20 @@ pub fn optimize(
         lines.retain(|l| length(l) >= s.min_length);
     }
     if s.order {
-        lines = order(lines, home, limit, ctl)?;
+        lines = order(lines, home, WORK, ctl)?;
         rotate_loops(&mut lines, home);
     }
     Ok(lines)
 }
 
+/// Verglichene Paare je Stift, etwa eine bis zwei Sekunden
+pub(crate) const WORK: usize = 200_000_000;
+
 /// Reihenfolge und Richtung für kurze Leerwege
 pub(crate) fn order(
     lines: Vec<Polyline>,
     home: Point,
-    limit: Duration,
+    limit: usize,
     ctl: &Control,
 ) -> Result<Vec<Polyline>, Cancelled> {
     let mut lines = nearest_neighbour(lines, home, ctl)?;
@@ -307,17 +308,19 @@ fn nearest_neighbour(
     Ok(out)
 }
 
-/// Dreht Abschnitte der Reihenfolge um, solange es Leerweg spart oder bis die Zeit um ist.
+/// Dreht Abschnitte der Reihenfolge um, solange es Leerweg spart oder bis das Pensum
+/// erledigt ist. Eine Uhr gibt es bewusst nicht: Gleiche Linien müssen immer dieselbe
+/// Reihenfolge ergeben, sonst passt ein später erzeugter Rest nicht zur ersten Datei.
 fn two_opt(
     lines: &mut [Polyline],
     home: Point,
-    limit: Duration,
+    limit: usize,
     ctl: &Control,
 ) -> Result<(), Cancelled> {
     /// Weiter auseinander liegende Paare bringen nach der ersten Sortierung selten etwas.
     const WINDOW: usize = 1000;
     let n = lines.len();
-    let start = Instant::now();
+    let mut work = 0;
     // (Anfang, Schluss, Linie, umgedreht)
     let mut seq: Vec<(Point, Point, usize, bool)> = lines
         .iter()
@@ -332,18 +335,19 @@ fn two_opt(
         for i in 0..n {
             if i % 16 == 0 {
                 ctl.check()?;
-                let used = start.elapsed().as_secs_f32() / limit.as_secs_f32().max(1e-3);
-                ctl.set_progress(0.5 + 0.5 * used.min(1.0));
-                if start.elapsed() >= limit {
+                ctl.set_progress(0.5 + 0.5 * (work as f32 / limit as f32).min(1.0));
+                if work >= limit {
                     break 'passes;
                 }
             }
             let before = if i == 0 { home } else { seq[i - 1].1 };
+            work += n.min(i + WINDOW) - i;
             for j in i..n.min(i + WINDOW) {
                 let after = if j + 1 == n { home } else { seq[j + 1].0 };
                 let old = before.dist(seq[i].0) + seq[j].1.dist(after);
                 let new = before.dist(seq[j].1) + seq[i].0.dist(after);
                 if new + 1e-6 < old {
+                    work += j - i;
                     seq[i..=j].reverse();
                     for s in &mut seq[i..=j] {
                         *s = (s.1, s.0, s.2, !s.3);
@@ -407,10 +411,8 @@ mod tests {
     use super::*;
     use crate::geom::pt;
 
-    const LIMIT: Duration = Duration::from_millis(300);
-
     fn run(lines: Vec<Polyline>, s: &Settings) -> Vec<Polyline> {
-        optimize(lines, s, pt(0.0, 0.0), LIMIT, &Control::default()).unwrap()
+        optimize(lines, s, pt(0.0, 0.0), &Control::default()).unwrap()
     }
 
     /// Wiederholbarer Zufall zwischen 0 und 1
@@ -511,12 +513,12 @@ mod tests {
         let ctl = Control::default();
         ctl.cancel();
         let s = Settings::default();
-        let r = optimize(sticks(10), &s, pt(0.0, 0.0), LIMIT, &ctl);
+        let r = optimize(sticks(10), &s, pt(0.0, 0.0), &ctl);
         assert_eq!(r, Err(Cancelled));
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         assert!(run(sticks(30_000), &s).len() > 20_000);
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < std::time::Duration::from_secs(10),
             "{:?}",
             start.elapsed()
         );

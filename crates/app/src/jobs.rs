@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, ColorImage};
 use plotter_core::doc::{Generated, ImageSource, Project};
+use plotter_core::gcode::thumb::Thumb;
 use plotter_core::gcode::{Export, bgcode};
 use plotter_core::method::{Cancelled, Control};
 use plotter_core::profile::Profile;
@@ -288,6 +289,8 @@ pub struct GcodeFile {
     pub seconds: f64,
     /// Vorschlag für das Format. Es entscheidet die Endung der Datei.
     pub binary: bool,
+    /// Vorschaubilder, nur in der gepackten Datei
+    pub thumbs: Vec<Thumb>,
 }
 
 impl GcodeFile {
@@ -295,7 +298,7 @@ impl GcodeFile {
         let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
         let packed;
         let data = if ext == "bgcode" || ext == "bgc" {
-            packed = bgcode::pack(&self.text, self.seconds, &crate::app::now())
+            packed = bgcode::pack(&self.text, self.seconds, &crate::app::now(), &self.thumbs)
                 .ok_or(crate::text::PACK_FAILED)?;
             &packed
         } else {
@@ -315,6 +318,7 @@ mod tests {
             text: "G90\nM84\n".repeat(50),
             seconds: 5.0,
             binary: false,
+            thumbs: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("plotter-format-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

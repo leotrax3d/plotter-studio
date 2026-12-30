@@ -2,10 +2,9 @@
 
 use super::{Cancelled, Control, Field, Random};
 use crate::geom::{Point, Polyline, pt};
-use crate::optimize::{Ends, order};
+use crate::optimize::{Ends, WORK, order};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,7 +95,7 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
     if p.connect {
         let dots = points.into_iter().map(|q| vec![q]).collect();
         // Großzügige Grenze: Meist ist die Suche vorher fertig und das Ergebnis wiederholbar.
-        let line = order(dots, pt(-half.x, -half.y), Duration::from_secs(8), ctl)?;
+        let line = order(dots, pt(-half.x, -half.y), 4 * WORK, ctl)?;
         return Ok(vec![line.concat()]);
     }
     if p.size <= 0.0 {

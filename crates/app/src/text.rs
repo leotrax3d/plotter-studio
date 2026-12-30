@@ -5,6 +5,7 @@ use eframe::egui::Key;
 use plotter_core::calib::Step;
 use plotter_core::font::Font;
 use plotter_core::gcode::check::IssueKind;
+use plotter_core::raster::Brush;
 use plotter_core::raster::ImageError;
 use plotter_core::store::LoadError;
 use plotter_core::svg::{SvgError, SvgNote};
@@ -139,14 +140,51 @@ pub const VORTEX: &str = "Wirbelgröße";
 pub const TWIST: &str = "Drall";
 pub const MAX_LENGTH: &str = "Höchstlänge";
 
-pub const TOOLS: [(Tool, &str, Key); 6] = [
+pub const TOOLS: [(Tool, &str, Key); 7] = [
     (Tool::Select, "Auswählen", Key::V),
     (Tool::Freehand, "Freihand", Key::B),
     (Tool::Line, "Linie", Key::L),
     (Tool::Rectangle, "Rechteck", Key::R),
     (Tool::Ellipse, "Ellipse", Key::E),
     (Tool::Text, "Text", Key::T),
+    (Tool::Brush, "Pinsel", Key::P),
 ];
+pub const BRUSH: &str = "Pinsel";
+pub const BRUSHES: [(Brush, &str); 3] = [
+    (Brush::Hide, "Ausblenden"),
+    (Brush::Dense, "Dichter"),
+    (Brush::Restore, "Radieren"),
+];
+pub const BRUSH_CLEAR: &str = "Alles zurücksetzen";
+pub const FIT_PEN: &str = "An Stift anpassen";
+pub const FILL: &str = "Flächen";
+pub const FILL_ON: &str = "Schraffieren";
+pub const DENSITY: &str = "Deckung";
+pub const PRESET: &str = "Vorlage";
+pub const PRESETS: &str = "Die Datei mit den Vorlagen";
+pub const PRESET_OWN: &str = "Eigene Werte";
+pub const PRESET_ADD: &str = "Als Vorlage speichern";
+pub const PRESET_NAMES: [&str; 5] = [
+    "Standard",
+    "Porträt fein",
+    "Skizze schnell",
+    "Nur Umrisse",
+    "Kupferstich",
+];
+pub const SELECT_ALL: &str = "Alles auswählen";
+pub const GROUP: &str = "Gruppieren";
+pub const UNGROUP: &str = "Gruppe lösen";
+pub const ALIGN_TO: [(bool, &str); 2] = [(false, "Blatt"), (true, "Auswahl")];
+pub const ALIGN_AT: &str = "Bezug";
+pub const XY_CORRECTION: &str = "Versatz";
+pub const MARKS: &str = "Passermarken";
+pub const DISPLAY_START: &str = "Ablauf";
+pub const PROBE: &str = "Testlauf vor dem Start";
+pub const RESUME: &str = "Fortsetzen";
+pub const RESUME_FROM: &str = "Ab";
+pub const SAVE_REST: &str = "Rest speichern …";
+pub const REST: &str = "Rest";
+pub const NOTHING_LEFT: &str = "Ab dieser Stelle ist nichts mehr zu zeichnen.";
 pub const TEXT: &str = "Text";
 pub const NEW_TEXT: &str = "Text";
 pub const FONT: &str = "Schrift";
@@ -370,12 +408,13 @@ pub fn zoom(px_per_mm: f64) -> String {
     format!("{:.0} %", px_per_mm * 25.4 / 96.0 * 100.0)
 }
 
+pub fn time(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
 pub fn clock(t: f64, total: f64) -> String {
-    let f = |s: f64| {
-        let s = s.max(0.0) as u64;
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    };
-    format!("{} / {}", f(t), f(total))
+    format!("{} / {}", time(t), time(total))
 }
 
 pub fn metres(mm: f64) -> String {

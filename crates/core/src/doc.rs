@@ -1,11 +1,12 @@
 //! Das Dokument: Papier, Stifte, Ebenen.
 
+use crate::fill::{Area, Fill};
 use crate::font::Text;
 use crate::geom::{Placement, Point, Polyline, Rect, bounds, pt};
-use crate::method::{Cancelled, Control, Field, Method, run};
+use crate::method::{Cancelled, Control, Field, Method, clip, run};
 use crate::optimize;
 use crate::profile::Profile;
-use crate::raster::{Adjust, Gray, Picture, output_size, process};
+use crate::raster::{Adjust, Brush, Gray, Mask, Picture, output_size, process, to_source};
 use crate::smooth;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub struct Pen {
     pub speed: f64,
     /// Wird auf alle Z-Höhen dieses Stifts addiert
     pub z_offset: f64,
+    /// So weit neben dem Stiftversatz des Druckers sitzt die Spitze in dieser Kassette
+    #[serde(default)]
+    pub offset: Point,
 }
 
 impl Pen {
@@ -41,6 +45,7 @@ impl Default for Pen {
             width: 0.5,
             speed: 40.0,
             z_offset: 0.0,
+            offset: pt(0.0, 0.0),
         }
     }
 }
@@ -91,6 +96,12 @@ pub struct Layer {
     /// Freihandebene, die weitere Striche aufnimmt
     #[serde(default)]
     pub sketch: bool,
+    /// Flächen, die schraffiert werden können
+    #[serde(default)]
+    pub fill: Option<Fill>,
+    /// Ebenen mit derselben Nummer gehören zusammen.
+    #[serde(default)]
+    pub group: Option<u32>,
 }
 
 /// Ein Bild samt Bearbeitung und Verfahren. Daraus werden die Linien berechnet.
@@ -105,6 +116,12 @@ pub struct ImageSource {
     pub split: Option<Split>,
     #[serde(default)]
     pub smooth: smooth::Settings,
+    /// Abstände an die Strichbreite anpassen
+    #[serde(default)]
+    pub fit: bool,
+    /// Mit dem Pinsel ausgeblendet oder verdichtet
+    #[serde(default)]
+    pub mask: Option<Arc<Mask>>,
 }
 
 /// Farbauszug: Jeder Bildpunkt geht an den Stift, mit dem er sich am besten mischen lässt.
@@ -152,11 +169,31 @@ impl ImageSource {
         pt(w as f64, h as f64) * self.mm_per_px
     }
 
+    /// Malt auf die Maske. Der Weg liegt in mm um die Bildmitte, vor der Platzierung.
+    pub fn paint(&mut self, path: &[Point], radius: f64, brush: Brush) {
+        let half = self.size() * 0.5;
+        let k = 1.0 / self.mm_per_px;
+        let path = path.iter().map(|p| {
+            let (x, y) = ((p.x + half.x) * k, (half.y - p.y) * k);
+            to_source(&self.picture, &self.adjust, x, y)
+        });
+        let path: Vec<_> = path.collect();
+        let mut mask = self.mask.take();
+        let m = mask.get_or_insert_with(|| Arc::new(Mask::new(&self.picture)));
+        let scale = m.width as f64 / self.picture.width as f64;
+        Arc::make_mut(m).paint(&path, radius * k * scale, brush);
+        self.mask = mask.filter(|m| !m.is_neutral());
+    }
+
     pub fn generate(&self, ctl: &Control) -> Result<Generated, Cancelled> {
         ctl.check()?;
-        let p = process(&self.picture, &self.adjust, self.split.as_ref());
+        let (split, mask) = (self.split.as_ref(), self.mask.as_deref());
+        let p = process(&self.picture, &self.adjust, split, mask);
+        // Punkte lassen sich nicht aufschneiden, alles andere wird erst danach ausgeblendet.
+        let dots = matches!(self.method, Method::Dots(_));
+        let gray = p.full.as_ref().filter(|_| !dots).unwrap_or(&p.gray);
         let smoothing = self.smooth.on && self.method.follows_edges();
-        let fine = smoothing.then(|| smooth::refine(&p.gray, self.mm_per_px));
+        let fine = smoothing.then(|| smooth::refine(gray, self.mm_per_px));
         let fine = fine.flatten();
         let field = match &fine {
             Some((gray, mm_per_px)) => Field {
@@ -164,7 +201,7 @@ impl ImageSource {
                 mm_per_px: *mm_per_px,
             },
             None => Field {
-                gray: &p.gray,
+                gray,
                 mm_per_px: self.mm_per_px,
             },
         };
@@ -186,6 +223,13 @@ impl ImageSource {
                 Ok(())
             })?;
         }
+        if let Some(keep) = p.keep.as_ref().filter(|_| !dots) {
+            let keep = Field {
+                gray: keep,
+                mm_per_px: self.mm_per_px,
+            };
+            lines = clip(lines, &keep);
+        }
         Ok(Generated {
             lines,
             gray: p.gray,
@@ -200,6 +244,7 @@ impl ImageSource {
                 != (other.adjust, other.method, other.mm_per_px)
             || self.split != other.split
             || self.smooth != other.smooth
+            || self.mask.as_ref().map(Arc::as_ptr) != other.mask.as_ref().map(Arc::as_ptr)
     }
 }
 
@@ -209,7 +254,7 @@ impl Layer {
         let (w, h) = (picture.width as f64, picture.height as f64);
         let mm_per_px = (target.width() / w).min(target.height() / h);
         let mut adjust = Adjust::default();
-        adjust.auto_tones(&picture);
+        adjust.auto_tones(&picture, None);
         let mut layer = Self::from_lines(id, name, pen, Vec::new());
         layer.placement.center = target.center();
         layer.image = Some(ImageSource {
@@ -219,8 +264,72 @@ impl Layer {
             mm_per_px,
             split: None,
             smooth: smooth::Settings::default(),
+            fit: true,
+            mask: None,
         });
         layer
+    }
+
+    /// Linien und Flächen einer Farbe aus einer Vektorgrafik
+    pub fn from_vector(
+        id: u32,
+        name: String,
+        pen: &Pen,
+        color: [u8; 3],
+        lines: Vec<Polyline>,
+        areas: Vec<Area>,
+    ) -> Self {
+        let own = areas.iter().filter(|a| a.own);
+        let extent = own.flat_map(|a| a.rings.iter()).flatten();
+        let extent = Rect::around(extent.chain(lines.iter().flatten()).copied());
+        let mut layer = Self::from_lines(id, name, pen.id, lines);
+        if let Some(extent) = extent.filter(|_| areas.iter().any(|a| a.own)) {
+            let shift = |rings: &[Polyline], by: Point| -> Vec<Polyline> {
+                let ring = |r: &Polyline| r.iter().map(|&p| p + by).collect();
+                rings.iter().map(ring).collect()
+            };
+            let c = extent.center();
+            let outline = shift(&layer.lines, layer.placement.center - c);
+            layer.placement.center = c;
+            let areas = areas.into_iter().map(|a| Area {
+                rings: Arc::new(shift(&a.rings, c * -1.0)),
+                ..a
+            });
+            // Hellere Flächen als die Tinte bekommen einen größeren Abstand.
+            let ink = (255.0 - pen.lightness()).max(1.0);
+            let light = Pen {
+                color,
+                ..Pen::default()
+            };
+            let density = (255.0 - light.lightness()) / ink;
+            layer.fill = Some(Fill::new(areas.collect(), outline, density));
+            layer.fit_pen(pen.width);
+        }
+        layer
+    }
+
+    /// Passt Abstände an den Stift an und erneuert die Schraffur, wenn sie überholt ist.
+    /// Liefert, ob sich etwas änderte.
+    pub fn fit_pen(&mut self, width: f64) -> bool {
+        let mut changed = false;
+        if let Some(i) = self.image.as_mut().filter(|i| i.fit) {
+            let before = i.method;
+            i.method.fit_pen(width);
+            changed = i.method != before;
+        }
+        let scale = self.placement.scale.x.abs();
+        if let Some(f) = &mut self.fill {
+            if f.fit {
+                f.spacing = (width * 120.0 / f.density.max(0.05)).round() / 100.0;
+            }
+            let key = f.key(scale);
+            if f.built != Some(key) {
+                self.lines = Arc::new(f.lines(scale));
+                f.built = Some(key);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Textebene, deren erste Grundlinie bei `at` beginnt.
@@ -313,30 +422,6 @@ impl Layer {
         }
     }
 
-    /// Rückt an Kanten oder Mitte von `edges`, sonst aufs Raster. `reach` ist der Fangabstand.
-    pub fn snap(&mut self, edges: Option<&Rect>, grid: f64, reach: f64) {
-        let Some(b) = self.placed_bounds() else {
-            return;
-        };
-        let axis = |own: [f64; 3], to: Option<[f64; 3]>| {
-            let near = to.and_then(|to| {
-                let pairs = [(0, 0), (1, 1), (2, 2), (0, 2), (2, 0)];
-                let all = pairs.map(|(i, j)| to[j] - own[i]);
-                let best = all.into_iter().min_by(|a, b| a.abs().total_cmp(&b.abs()));
-                best.filter(|d| d.abs() <= reach)
-            });
-            near.unwrap_or(if grid > 0.0 {
-                (own[0] / grid).round() * grid - own[0]
-            } else {
-                0.0
-            })
-        };
-        let x = |r: &Rect| [r.min.x, r.center().x, r.max.x];
-        let y = |r: &Rect| [r.min.y, r.center().y, r.max.y];
-        let d = pt(axis(x(&b), edges.map(x)), axis(y(&b), edges.map(y)));
-        self.placement.center = self.placement.center + d;
-    }
-
     /// Umriss um den eigenen Mittelpunkt, vor der Platzierung.
     fn local_bounds(&self) -> Option<Rect> {
         match &self.image {
@@ -344,7 +429,10 @@ impl Layer {
                 let h = i.size() * 0.5;
                 Some(Rect::new(-h.x, -h.y, h.x, h.y))
             }
-            None => bounds(&self.lines),
+            None => {
+                let area = self.fill.iter().flat_map(Fill::points);
+                Rect::around(self.lines.iter().flatten().chain(area).copied())
+            }
         }
     }
 
@@ -368,6 +456,8 @@ impl Layer {
             image: None,
             text: None,
             sketch: false,
+            fill: None,
+            group: None,
         }
     }
 
@@ -384,12 +474,9 @@ impl Layer {
             let corners = [b.min, b.max, pt(b.min.x, b.max.y), pt(b.max.x, b.min.y)];
             return Rect::around(corners.map(|p| self.placement.apply(p)));
         }
-        Rect::around(
-            self.lines
-                .iter()
-                .flatten()
-                .map(|&p| self.placement.apply(p)),
-        )
+        let area = self.fill.iter().flat_map(Fill::points);
+        let all = self.lines.iter().flatten().chain(area);
+        Rect::around(all.map(|&p| self.placement.apply(p)))
     }
 
     /// Größe ohne Drehung.
@@ -414,6 +501,10 @@ pub struct Project {
     /// Stifte selbsttätig von hell nach dunkel ordnen
     pub light_first: bool,
     pub optimize: optimize::Settings,
+    /// Vor dem ersten Strich den Umriss angehoben abfahren und warten
+    pub probe: bool,
+    /// Kreuze am Blattrand, die jeder Stift zeichnet
+    pub marks: bool,
 }
 
 impl Default for Project {
@@ -425,6 +516,8 @@ impl Default for Project {
             layers: Vec::new(),
             light_first: true,
             optimize: optimize::Settings::default(),
+            probe: false,
+            marks: false,
         }
     }
 }
@@ -434,14 +527,19 @@ impl Layer {
     fn same(&self, o: &Self) -> bool {
         let content = match (&self.image, &o.image) {
             (Some(a), Some(b)) => !a.differs(b),
-            (None, None) => Arc::ptr_eq(&self.lines, &o.lines),
+            (None, None) => match (&self.fill, &o.fill) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => Arc::ptr_eq(&self.lines, &o.lines),
+                _ => false,
+            },
             _ => false,
         };
         content
             && self.placement == o.placement
             && self.name == o.name
             && self.text == o.text
-            && self.sketch == o.sketch
+            && (self.sketch, self.group) == (o.sketch, o.group)
+            && self.image.as_ref().map(|i| i.fit) == o.image.as_ref().map(|i| i.fit)
             && (self.id, self.pen, self.visible, self.locked) == (o.id, o.pen, o.visible, o.locked)
     }
 }
@@ -453,6 +551,7 @@ impl Project {
             && self.pens == o.pens
             && self.light_first == o.light_first
             && self.optimize == o.optimize
+            && (self.probe, self.marks) == (o.probe, o.marks)
             && self.layers.len() == o.layers.len()
             && self.layers.iter().zip(&o.layers).all(|(a, b)| a.same(b))
     }
@@ -535,15 +634,55 @@ impl Project {
         true
     }
 
-    pub fn duplicate(&mut self, id: u32) -> Option<u32> {
-        let i = self.layers.iter().position(|l| l.id == id)?;
-        let mut copy = self.layers[i].clone();
-        copy.id = self.next_layer_id();
-        copy.locked = false;
-        copy.placement.center = copy.placement.center + pt(5.0, -5.0);
-        let new = copy.id;
-        self.layers.insert(i + 1, copy);
-        Some(new)
+    /// Kopiert Ebenen über ihre Vorlagen. Gruppen bleiben als neue Gruppen erhalten.
+    pub fn duplicate(&mut self, ids: &[u32]) -> Vec<u32> {
+        let mut groups: Vec<(u32, u32)> = Vec::new();
+        let mut new = Vec::new();
+        let copies = self.layers.iter().filter(|l| ids.contains(&l.id));
+        for mut copy in copies.cloned().collect::<Vec<_>>() {
+            copy.id = self.next_layer_id();
+            copy.locked = false;
+            copy.placement.center = copy.placement.center + pt(5.0, -5.0);
+            copy.group = copy.group.map(|g| {
+                if let Some(known) = groups.iter().find(|k| k.0 == g) {
+                    return known.1;
+                }
+                let fresh = self.next_group();
+                groups.push((g, fresh));
+                fresh
+            });
+            new.push(copy.id);
+            self.layers.push(copy);
+        }
+        new
+    }
+
+    fn next_group(&self) -> u32 {
+        self.layers
+            .iter()
+            .filter_map(|l| l.group)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Fasst Ebenen zusammen oder löst ihre Gruppen auf.
+    pub fn set_group(&mut self, ids: &[u32], on: bool) {
+        let group = on.then(|| self.next_group());
+        for l in self.layers.iter_mut().filter(|l| ids.contains(&l.id)) {
+            l.group = group;
+        }
+    }
+
+    /// Hält Abstände und Schraffuren passend zu den Stiften. Liefert, ob sich etwas änderte.
+    pub fn fit_pens(&mut self) -> bool {
+        let pens: Vec<(u32, f64)> = self.pens.iter().map(|p| (p.id, p.width)).collect();
+        let mut changed = false;
+        for l in &mut self.layers {
+            let width = pens.iter().find(|p| p.0 == l.pen).map_or(0.5, |p| p.1);
+            changed |= l.fit_pen(width);
+        }
+        changed
     }
 
     /// Ersetzt eine Bildebene durch einen Farbauszug je Stift.
@@ -581,6 +720,36 @@ impl Project {
         self.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1
     }
 
+    /// Bereich auf dem Blatt, den der Stift erreicht. Liegt es ganz daneben, die Zeichenfläche.
+    pub fn usable(&self) -> Rect {
+        let (a, p) = (self.profile.drawing_area(), self.paper.rect());
+        let r = Rect::new(
+            a.min.x.max(p.min.x),
+            a.min.y.max(p.min.y),
+            a.max.x.min(p.max.x),
+            a.max.y.min(p.max.y),
+        );
+        if r.width() > 1.0 && r.height() > 1.0 {
+            r
+        } else {
+            a
+        }
+    }
+
+    /// Was außer den Linien in die Datei gehört
+    pub fn plan(&self) -> Plan {
+        Plan {
+            optimize: self.optimize,
+            paper: Some(self.paper.rect()),
+            probe: self.probe,
+            marks: if self.marks {
+                register_marks(&self.usable())
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     /// Sichtbare Linien je Stift, in Zeichenreihenfolge. Stifte ohne Linien fehlen.
     pub fn jobs(&self) -> Vec<PenJob> {
         self.pens
@@ -602,6 +771,50 @@ impl Project {
     }
 }
 
+/// Verschiebung, die `b` an Kanten oder Mitte von `edges` rückt, sonst aufs Raster.
+/// `reach` ist der Fangabstand.
+pub fn snap(b: &Rect, edges: Option<&Rect>, grid: f64, reach: f64) -> Point {
+    let axis = |own: [f64; 3], to: Option<[f64; 3]>| {
+        let near = to.and_then(|to| {
+            let pairs = [(0, 0), (1, 1), (2, 2), (0, 2), (2, 0)];
+            let all = pairs.map(|(i, j)| to[j] - own[i]);
+            let best = all.into_iter().min_by(|a, b| a.abs().total_cmp(&b.abs()));
+            best.filter(|d| d.abs() <= reach)
+        });
+        near.unwrap_or(if grid > 0.0 {
+            (own[0] / grid).round() * grid - own[0]
+        } else {
+            0.0
+        })
+    };
+    let x = |r: &Rect| [r.min.x, r.center().x, r.max.x];
+    let y = |r: &Rect| [r.min.y, r.center().y, r.max.y];
+    pt(axis(x(b), edges.map(x)), axis(y(b), edges.map(y)))
+}
+
+/// Einstellungen für eine Datei
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub optimize: optimize::Settings,
+    pub paper: Option<Rect>,
+    pub probe: bool,
+    /// Passermarken. Sie gelten nur bei mehreren Stiften.
+    pub marks: Vec<Polyline>,
+}
+
+/// Vier Kreuze in den Ecken. Decken sie sich in allen Farben, passt der Versatz.
+fn register_marks(r: &Rect) -> Vec<Polyline> {
+    const ARM: f64 = 2.5;
+    const INSET: f64 = 5.0;
+    if r.width().min(r.height()) < 4.0 * INSET {
+        return Vec::new();
+    }
+    let (a, b) = (r.min + pt(INSET, INSET), r.max - pt(INSET, INSET));
+    let corners = [a, pt(b.x, a.y), b, pt(a.x, b.y)];
+    let cross = |c: Point| [pt(ARM, 0.0), pt(0.0, ARM)].map(|d| vec![c - d, c + d]);
+    corners.into_iter().flat_map(cross).collect()
+}
+
 /// Alles, was mit einem Stift gezeichnet wird, in Stiftkoordinaten.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PenJob {
@@ -611,6 +824,9 @@ pub struct PenJob {
     pub z: Vec<f64>,
     /// Wege, die mit angehobenem Stift langsam abgefahren werden
     pub hover: Vec<Polyline>,
+    /// Testlauf vor dem ersten Strich um dieses Rechteck, danach wird gewartet.
+    /// Gilt nur beim ersten Stift.
+    pub probe: Option<Rect>,
 }
 
 impl PenJob {
@@ -620,6 +836,7 @@ impl PenJob {
             lines: Vec::new(),
             z: Vec::new(),
             hover: Vec::new(),
+            probe: None,
         }
     }
 }
@@ -672,7 +889,8 @@ mod tests {
         l.align(&sheet, true, 0);
         assert_eq!(l.placed_bounds().unwrap().max, sheet.max);
         l.placement.center = pt(18.0, 50.3);
-        l.snap(Some(&sheet), 5.0, 2.0);
+        let b = l.placed_bounds().unwrap();
+        l.placement.center = l.placement.center + snap(&b, Some(&sheet), 5.0, 2.0);
         let b = l.placed_bounds().unwrap();
         // X an der Blattkante, Y auf dem Raster
         assert!((b.min.x - 12.0).abs() < 1e-9 && (b.min.y - 40.0).abs() < 1e-9);
@@ -733,6 +951,81 @@ mod tests {
         image.smooth.on = false;
         let raw = ripple(image);
         assert!(smooth < 1.2 && raw > 1.5 * smooth, "{raw} {smooth}");
+    }
+
+    #[test]
+    fn pinsel_trifft_die_gezeigte_stelle() {
+        // Überall gleich dunkel, damit nur die Maske Kanten machen kann.
+        let picture = Picture {
+            width: 80,
+            height: 60,
+            rgb: vec![[90; 3]; 80 * 60],
+        };
+        let sheet = Rect::new(0.0, 0.0, 160.0, 120.0);
+        for (turns, flip_h, flip_v) in [
+            (0, false, false),
+            (1, false, false),
+            (2, true, false),
+            (3, false, true),
+            (1, true, true),
+        ] {
+            let mut l = Layer::from_image(1, String::new(), 1, picture.clone(), sheet);
+            let image = l.image.as_mut().unwrap();
+            image.adjust = Adjust {
+                turns,
+                flip_h,
+                flip_v,
+                crop: [0.1, 0.0, 0.0, 0.2],
+                ..Adjust::default()
+            };
+            let spot = pt(20.0, -15.0);
+            image.paint(&[spot, spot + pt(8.0, 0.0)], 10.0, Brush::Hide);
+            let g = image.generate(&Control::default()).unwrap();
+            let near = |p: &Point| p.dist(spot).min(p.dist(spot + pt(8.0, 0.0)));
+            assert!(g.lines.iter().flatten().all(|p| near(p) > 7.5));
+            // Rund um die Stelle wird weiter gezeichnet, aber ohne Umriss der Maske.
+            assert!(g.lines.iter().flatten().any(|p| near(p) < 13.0));
+            image.paint(&[spot, spot + pt(8.0, 0.0)], 12.0, Brush::Restore);
+            assert!(image.mask.is_none());
+        }
+    }
+
+    #[test]
+    fn abstand_folgt_dem_stift_nur_wenn_gewuenscht() {
+        let picture = Picture {
+            width: 4,
+            height: 4,
+            rgb: vec![[0; 3]; 16],
+        };
+        let sheet = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut p = Project::default();
+        let l = Layer::from_image(1, String::new(), 1, picture, sheet);
+        p.layers.push(l);
+        assert!(!p.fit_pens());
+        let spacing = |p: &Project| match p.layers[0].image.as_ref().unwrap().method {
+            Method::Sketch(s) => s.spacing,
+            _ => 0.0,
+        };
+        p.pens[0].width = 1.0;
+        assert!(p.fit_pens());
+        assert_eq!(spacing(&p), 1.2);
+        p.layers[0].image.as_mut().unwrap().fit = false;
+        p.pens[0].width = 0.3;
+        assert!(!p.fit_pens());
+        assert_eq!(spacing(&p), 1.2);
+    }
+
+    #[test]
+    fn gruppen_kopieren() {
+        let mut p = Project::default();
+        for id in 1..=3 {
+            let line = vec![vec![pt(0.0, 0.0), pt(1.0, 1.0)]];
+            p.layers.push(Layer::from_lines(id, "a".into(), 1, line));
+        }
+        p.set_group(&[1, 2], true);
+        assert_eq!(p.duplicate(&[1, 2, 3]), [4, 5, 6]);
+        let g: Vec<_> = p.layers.iter().map(|l| l.group).collect();
+        assert_eq!(g, [Some(1), Some(1), None, Some(2), Some(2), None]);
     }
 
     #[test]

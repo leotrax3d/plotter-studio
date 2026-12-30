@@ -1,6 +1,6 @@
 //! Leisten rund um die Zeichenfläche.
 
-use crate::app::{Pane, Stage, Studio};
+use crate::app::{Pane, Stage, Studio, Tool};
 use crate::session::Next;
 use crate::widgets::{
     DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
@@ -10,7 +10,7 @@ use crate::{calibrate, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
 use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
-use plotter_core::method::{Method, centerline, contour, dots, flow, hatch, sketch, waves};
+use plotter_core::method::{Method, Preset, centerline, contour, dots, flow, hatch, sketch, waves};
 use plotter_core::profile::Profile;
 use plotter_core::raster::{Adjust, Threshold};
 
@@ -115,6 +115,13 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
+/// Enthält die Auswahl eine Gruppe?
+fn grouped(app: &Studio) -> bool {
+    let ids = app.selection();
+    let mut all = app.project.layers.iter();
+    all.any(|l| l.group.is_some() && ids.contains(&l.id))
+}
+
 fn edit_menu(app: &mut Studio, ui: &mut Ui) {
     ui.menu_button(text::EDIT, |ui| {
         ui.set_min_width(210.0);
@@ -125,14 +132,27 @@ fn edit_menu(app: &mut Studio, ui: &mut Ui) {
             app.redo();
         }
         ui.separator();
-        let locked = app.selected_layer().map(|l| l.locked);
-        if item(ui, text::DUPLICATE, "Strg+D", locked.is_some()) {
+        let count = app.selection().len();
+        if item(
+            ui,
+            text::SELECT_ALL,
+            "Strg+A",
+            !app.project.layers.is_empty(),
+        ) {
+            app.select_everything();
+        }
+        if item(ui, text::DUPLICATE, "Strg+D", count > 0) {
             app.duplicate();
         }
-        if item(ui, text::DELETE, "Entf", locked == Some(false))
-            && let Some(id) = app.selected
-        {
-            app.delete_layer(id);
+        if item(ui, text::DELETE, "Entf", !app.movable().is_empty()) {
+            app.delete_selection();
+        }
+        ui.separator();
+        if item(ui, text::GROUP, "Strg+G", count > 1) {
+            app.group(true);
+        }
+        if item(ui, text::UNGROUP, "Strg+Umschalt+G", grouped(app)) {
+            app.group(false);
         }
     });
 }
@@ -213,6 +233,7 @@ fn list_item(ui: &mut Ui, name: &str, on: bool, dim: bool) -> egui::Response {
 fn layers(app: &mut Studio, ui: &mut Ui) {
     ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
     let mut select = None;
+    let selection = app.selection();
     let mut changed = false;
     let height = (ui.available_height() - 34.0).max(60.0);
     ScrollArea::vertical().max_height(height).show(ui, |ui| {
@@ -243,7 +264,7 @@ fn layers(app: &mut Studio, ui: &mut Ui) {
                         }
                         return;
                     }
-                    let r = list_item(ui, &l.name, app.selected == Some(l.id), !l.visible);
+                    let r = list_item(ui, &l.name, selection.contains(&l.id), !l.visible);
                     if r.double_clicked() {
                         app.renaming = Some(l.id);
                     }
@@ -254,8 +275,20 @@ fn layers(app: &mut Studio, ui: &mut Ui) {
             });
         }
     });
-    if select.is_some() {
-        app.selected = select;
+    if let Some(id) = select {
+        let m = ui.input(|i| i.modifiers);
+        let at = |id: Option<u32>| app.project.layers.iter().position(|l| Some(l.id) == id);
+        match (m.command, m.shift, at(app.selected).zip(at(Some(id)))) {
+            (true, ..) => app.toggle_selected(id),
+            (_, true, Some((a, b))) => {
+                // Die bisherige Hauptauswahl bleibt der Anker.
+                let range = &app.project.layers[a.min(b)..=a.max(b)];
+                let mut ids: Vec<u32> = range.iter().map(|l| l.id).collect();
+                ids.sort_by_key(|i| Some(*i) == app.selected);
+                app.select_all(ids);
+            }
+            _ => app.selected = Some(id),
+        }
         if !app.stages().any(Stage::edits) {
             app.set_stage(Stage::Image);
         }
@@ -291,12 +324,9 @@ fn layer_tools(app: &mut Studio, ui: &mut Ui) {
             if icon(ui, Icon::Copy, text::DUPLICATE).clicked() {
                 app.duplicate();
             }
-            let free = at.is_some_and(|i| !app.project.layers[i].locked);
-            ui.add_enabled_ui(free, |ui| {
-                if icon(ui, Icon::Trash, text::DELETE).clicked()
-                    && let Some(id) = app.selected
-                {
-                    app.delete_layer(id);
+            ui.add_enabled_ui(!app.movable().is_empty(), |ui| {
+                if icon(ui, Icon::Trash, text::DELETE).clicked() {
+                    app.delete_selection();
                 }
             });
         });
@@ -319,7 +349,7 @@ pub fn tools(app: &mut Studio, ui: &mut Ui) {
         }
         for (kind, name, key) in text::TOOLS {
             if tool(ui, kind, name, key.name(), app.tool == kind).clicked() {
-                app.tool = kind;
+                app.set_tool(kind);
             }
         }
     });
@@ -379,15 +409,22 @@ pub fn right(app: &mut Studio, ui: &mut Ui) {
                 Stage::Image => {
                     let free = app.selected_layer().is_none_or(|l| !l.locked);
                     ui.add_enabled_ui(free, |ui| {
-                        text_settings(app, ui);
-                        transform(app, ui);
-                        adjust(app, ui);
+                        brush(app, ui);
+                        if app.selection().len() > 1 {
+                            transform_many(app, ui);
+                        } else {
+                            text_settings(app, ui);
+                            transform(app, ui);
+                            adjust(app, ui);
+                        }
                     });
                     paper(app, ui);
                     snapping(app, ui);
                 }
                 Stage::Lines => {
+                    brush(app, ui);
                     method(app, ui);
+                    fill(app, ui);
                     layer_pen(app, ui);
                 }
                 Stage::Pens => {
@@ -399,6 +436,64 @@ pub fn right(app: &mut Studio, ui: &mut Ui) {
                 Stage::Calibrate => calibrate::show(app, ui),
             }
         });
+    });
+}
+
+fn brush(app: &mut Studio, ui: &mut Ui) {
+    if app.tool != Tool::Brush {
+        return;
+    }
+    let mut clear = false;
+    let painted = app.selected_layer().and_then(|l| l.image.as_ref());
+    let painted = painted.is_some_and(|i| i.mask.is_some());
+    section(ui, text::BRUSH, |ui| {
+        segments(ui, &mut app.brush, &text::BRUSHES);
+        slider(ui, text::SIZE, &mut app.brush_size, 1.0..=100.0, 1, " mm");
+        clear = wide_button(ui, text::BRUSH_CLEAR, false, painted).clicked();
+    });
+    if clear && let Some(i) = app.selected_layer().and_then(|l| l.image.as_mut()) {
+        i.mask = None;
+        app.touch();
+    }
+}
+
+/// Lage mehrerer Ebenen gemeinsam
+fn transform_many(app: &mut Studio, ui: &mut Ui) {
+    let ids = app.movable();
+    let grouped = grouped(app);
+    let bounds = app.bounds_of(&ids);
+    section(ui, text::TRANSFORM, |ui| {
+        if let Some(b) = bounds {
+            let mut c = b.center();
+            let v = [&mut c.x, &mut c.y];
+            if pair(ui, text::POSITION, ["X", "Y"], v, -1000.0..=1000.0, &MM) {
+                app.move_by(&ids, c - b.center());
+            }
+            let (w, h) = (b.width(), b.height());
+            let (mut nw, mut nh) = (w, h);
+            let v = [&mut nw, &mut nh];
+            if pair(ui, text::SIZE, ["B", "H"], v, 0.1..=2000.0, &MM) {
+                let k = if nw != w { nw / w } else { nh / h };
+                app.scale_by(&ids, b.center(), k);
+            }
+            if ids.len() > 1 {
+                row(ui, text::ALIGN_AT, |ui| {
+                    segments(ui, &mut app.align_to_selection, &text::ALIGN_TO);
+                });
+            }
+            row(ui, text::ALIGN, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, name) in text::ALIGNMENTS.into_iter().enumerate() {
+                    if icon(ui, Icon::Align(i > 2, i % 3), name).clicked() {
+                        app.align_selection(i > 2, i % 3);
+                    }
+                }
+            });
+        }
+        let label = if grouped { text::UNGROUP } else { text::GROUP };
+        if wide_button(ui, label, false, true).clicked() {
+            app.group(!grouped);
+        }
     });
 }
 
@@ -459,7 +554,7 @@ fn adjust(app: &mut Studio, ui: &mut Ui) {
     let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) else {
         return;
     };
-    let picture = image.picture.clone();
+    let (picture, mask) = (image.picture.clone(), image.mask.clone());
     let a = &mut image.adjust;
     let before = *a;
     section(ui, text::GEOMETRY, |ui| {
@@ -495,7 +590,7 @@ fn adjust(app: &mut Studio, ui: &mut Ui) {
         slider(ui, text::BACKGROUND, &mut a.background, 0.5..=1.0, 2, "");
         check(ui, &mut a.invert, text::INVERT);
         if wide_button(ui, text::AUTO_TONES, false, true).clicked() {
-            a.auto_tones(&picture);
+            a.auto_tones(&picture, mask.as_deref());
         }
     });
     section(ui, text::DETAIL, |ui| {
@@ -576,6 +671,167 @@ fn paper(app: &mut Studio, ui: &mut Ui) {
     }
 }
 
+/// Regler für einen Abstand, gesperrt, solange er dem Stift folgt
+fn spacing(ui: &mut Ui, fit: bool, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>) {
+    ui.add_enabled_ui(!fit, |ui| slider(ui, label, v, range, 2, " mm"));
+}
+
+/// Mitgelieferte Vorlagen
+fn built_in() -> Vec<Preset> {
+    let base = sketch::Params::default();
+    let kinds = [
+        base,
+        sketch::Params {
+            detail: 0.25,
+            sensitivity: 0.6,
+            light: 0.92,
+            max_length: 25.0,
+            min_length: 1.5,
+            ..base
+        },
+        sketch::Params {
+            detail: 0.8,
+            light: 0.5,
+            cross: false,
+            max_length: 80.0,
+            min_length: 5.0,
+            ..base
+        },
+        sketch::Params {
+            shading: false,
+            ..base
+        },
+        sketch::Params {
+            across: true,
+            max_length: 120.0,
+            ..base
+        },
+    ];
+    let all = text::PRESET_NAMES.iter().zip(kinds);
+    all.map(|(name, p)| Preset {
+        name: (*name).into(),
+        method: Method::Sketch(p),
+        smooth: Default::default(),
+        fit: true,
+    })
+    .collect()
+}
+
+fn presets(app: &mut Studio, ui: &mut Ui) {
+    let pens = app.project.pens.clone();
+    let Some(l) = app.selected_layer() else {
+        return;
+    };
+    let width = pens.iter().find(|p| p.id == l.pen).map_or(0.5, |p| p.width);
+    let Some(image) = &l.image else {
+        return;
+    };
+    let now = Preset {
+        name: String::new(),
+        method: image.method,
+        smooth: image.smooth,
+        fit: image.fit,
+    };
+    let list = built_in();
+    let own = list.len();
+    let list: Vec<Preset> = list
+        .into_iter()
+        .chain(app.presets.iter().cloned())
+        .collect();
+    // Mit angepasstem Abstand zählt der nicht als Unterschied.
+    let fitted = |p: &Preset| {
+        let mut m = p.method;
+        if p.fit {
+            m.fit_pen(width);
+        }
+        m
+    };
+    let current = list
+        .iter()
+        .position(|p| (fitted(p), p.smooth, p.fit) == (now.method, now.smooth, now.fit));
+    let mut choose = None;
+    let mut store = false;
+    section(ui, text::PRESET, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if let Some(name) = &mut app.preset_name {
+                let edit = egui::TextEdit::singleline(name).desired_width(ui.available_width());
+                let r = ui.name_inputs(text::NAME, |ui| ui.add(edit));
+                if r.lost_focus() {
+                    let name = std::mem::take(name).trim().to_string();
+                    app.preset_name = None;
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter && !name.is_empty() {
+                        app.presets.retain(|p| p.name != name);
+                        app.presets.push(Preset { name, ..now });
+                        store = true;
+                    }
+                } else {
+                    r.request_focus();
+                }
+                return;
+            }
+            ui.name_inputs(text::PRESET, |ui| {
+                egui::ComboBox::from_id_salt("preset")
+                    .width(ui.available_width() - 46.0)
+                    .selected_text(current.map_or(text::PRESET_OWN, |i| &list[i].name))
+                    .show_ui(ui, |ui| {
+                        for (i, p) in list.iter().enumerate() {
+                            if ui.selectable_label(current == Some(i), &p.name).clicked() {
+                                choose = Some(i);
+                            }
+                        }
+                    });
+            });
+            if icon(ui, Icon::Plus, text::PRESET_ADD).clicked() {
+                app.preset_name = Some(String::new());
+            }
+            let mine = current.and_then(|i| i.checked_sub(own));
+            ui.add_enabled_ui(mine.is_some(), |ui| {
+                if icon(ui, Icon::Trash, text::DELETE).clicked()
+                    && let Some(i) = mine
+                {
+                    app.presets.remove(i);
+                    store = true;
+                }
+            });
+        });
+    });
+    if store {
+        app.store_presets();
+    }
+    if let Some(i) = choose
+        && let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut())
+    {
+        (image.method, image.smooth, image.fit) = (fitted(&list[i]), list[i].smooth, list[i].fit);
+        app.touch();
+    }
+}
+
+/// Schraffur gefüllter Flächen aus Vektorgrafiken
+fn fill(app: &mut Studio, ui: &mut Ui) {
+    let Some(f) = app.selected_layer().and_then(|l| l.fill.as_mut()) else {
+        return;
+    };
+    let before = f.clone();
+    section(ui, text::FILL, |ui| {
+        check(ui, &mut f.on, text::FILL_ON);
+        if f.on {
+            check(ui, &mut f.show_outline, text::OUTLINE);
+            check(ui, &mut f.fit, text::FIT_PEN);
+            if f.fit {
+                slider(ui, text::DENSITY, &mut f.density, 0.1..=1.0, 2, "");
+            }
+            spacing(ui, f.fit, text::SPACING, &mut f.spacing, 0.1..=10.0);
+            slider(ui, text::ANGLE, &mut f.angle, -90.0..=90.0, 0, "°");
+            check(ui, &mut f.cross, text::CROSS);
+        }
+    });
+    if !f.same(&before) {
+        app.touch();
+    }
+}
+
 fn method(app: &mut Studio, ui: &mut Ui) {
     let count = app.selected_layer().map(|l| l.lines.len());
     let Some(count) = count else {
@@ -583,8 +839,9 @@ fn method(app: &mut Studio, ui: &mut Ui) {
     };
     let mut changed = false;
     let mut underlay = app.show_image;
+    presets(app, ui);
     if let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) {
-        let before = (image.method, image.smooth);
+        let before = (image.method, image.smooth, image.fit);
         section(ui, text::METHOD, |ui| {
             let mut kind = match image.method {
                 Method::Sketch(_) => 0,
@@ -613,6 +870,10 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     _ => Method::Flow(flow::Params::default()),
                 };
             }
+            if image.method.has_spacing() {
+                check(ui, &mut image.fit, text::FIT_PEN);
+            }
+            let fit = image.fit;
             match &mut image.method {
                 Method::Sketch(p) => {
                     check(ui, &mut p.outline, text::OUTLINE);
@@ -622,7 +883,7 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     slider(ui, text::FINENESS, &mut p.detail, 0.1..=4.0, 2, " mm");
                     check(ui, &mut p.shading, text::SHADING);
                     if p.shading {
-                        slider(ui, text::SPACING, &mut p.spacing, 0.3..=5.0, 2, " mm");
+                        spacing(ui, fit, text::SPACING, &mut p.spacing, 0.3..=5.0);
                         slider(ui, text::LIGHT, &mut p.light, 0.1..=1.0, 2, "");
                         value(ui, text::MAX_LENGTH, &mut p.max_length, 2.0..=500.0, &MM);
                         check(ui, &mut p.cross, text::CROSS_SHADOW);
@@ -636,7 +897,7 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
                 }
                 Method::Hatch(p) => {
-                    slider(ui, text::SPACING, &mut p.spacing, 0.3..=8.0, 2, " mm");
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.3..=8.0);
                     slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
                     slider(ui, text::LAYERS_TONE, &mut p.levels, 1..=8, 0, "");
                     value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
@@ -655,15 +916,8 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
                 }
                 Method::Waves(p) => {
-                    slider(ui, text::SPACING, &mut p.spacing, 0.5..=10.0, 2, " mm");
-                    slider(
-                        ui,
-                        text::WAVELENGTH,
-                        &mut p.wavelength,
-                        0.5..=10.0,
-                        2,
-                        " mm",
-                    );
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.5..=10.0);
+                    spacing(ui, fit, text::WAVELENGTH, &mut p.wavelength, 0.5..=10.0);
                     slider(ui, text::AMPLITUDE, &mut p.amplitude, 0.0..=2.0, 2, "");
                     slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
                     check(ui, &mut p.skip_white, text::SKIP_WHITE);
@@ -678,7 +932,7 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     check(ui, &mut p.connect, text::CONNECT);
                 }
                 Method::Flow(p) => {
-                    slider(ui, text::SPACING, &mut p.spacing, 0.3..=5.0, 2, " mm");
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.3..=5.0);
                     slider(ui, text::VORTEX, &mut p.scale, 5.0..=200.0, 0, " mm");
                     slider(ui, text::TWIST, &mut p.twist, 0.0..=3.0, 2, "");
                     value(ui, text::MAX_LENGTH, &mut p.max_length, 2.0..=500.0, &MM);
@@ -695,7 +949,7 @@ fn method(app: &mut Studio, ui: &mut Ui) {
             }
             check(ui, &mut underlay, text::SHOW_IMAGE);
         });
-        changed = (image.method, image.smooth) != before;
+        changed = (image.method, image.smooth, image.fit) != before;
     }
     app.show_image = underlay;
     if changed {
@@ -813,6 +1067,9 @@ fn pens(app: &mut Studio, ui: &mut Ui) {
             });
         });
         changed |= check(ui, &mut app.project.light_first, text::LIGHT_FIRST);
+        ui.add_enabled_ui(app.project.pens.len() > 1, |ui| {
+            changed |= check(ui, &mut app.project.marks, text::MARKS);
+        });
     });
     if changed {
         app.touch();
@@ -834,6 +1091,8 @@ fn pen(app: &mut Studio, ui: &mut Ui) {
             });
             changed |= value(ui, text::WIDTH, &mut p.width, 0.05..=20.0, &FINE);
             changed |= value(ui, text::SPEED, &mut p.speed, 1.0..=350.0, &MM_S);
+            let v = [&mut p.offset.x, &mut p.offset.y];
+            changed |= pair(ui, text::XY_CORRECTION, ["X", "Y"], v, -5.0..=5.0, &FINE);
             changed |= value(ui, text::Z_CORRECTION, &mut p.z_offset, -5.0..=5.0, &FINE);
         });
     }
@@ -862,6 +1121,19 @@ fn preview(app: &mut Studio, ui: &mut Ui) {
                 });
             }
         });
+    }
+    let mut rest = false;
+    section(ui, text::RESUME, |ui| {
+        let time = app.player.time;
+        row(ui, text::RESUME_FROM, |ui| {
+            ui.monospace(time.map_or_else(|| "–".into(), text::time));
+        });
+        let ready = time.is_some() && app.current_export().is_some();
+        rest = wide_button(ui, text::SAVE_REST, false, ready).clicked();
+    });
+    if rest {
+        let ctx = ui.ctx().clone();
+        app.save_rest(&ctx);
     }
     let o = &mut app.project.optimize;
     let before = *o;
@@ -912,6 +1184,15 @@ fn preview(app: &mut Studio, ui: &mut Ui) {
 pub(crate) fn report(app: &mut Studio, ui: &mut Ui) {
     let mut save = false;
     let mut binary = app.project.profile.binary;
+    if app.stage == Stage::Export {
+        let before = app.project.probe;
+        section(ui, text::DISPLAY_START, |ui| {
+            check(ui, &mut app.project.probe, text::PROBE);
+        });
+        if app.project.probe != before {
+            app.touch();
+        }
+    }
     section(ui, text::REPORT, |ui| {
         let Some(e) = app.current_export() else {
             progress(app, ui);

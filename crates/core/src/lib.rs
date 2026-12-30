@@ -5,6 +5,7 @@
 
 pub mod calib;
 pub mod doc;
+pub mod fill;
 pub mod font;
 pub mod gcode;
 pub mod geom;

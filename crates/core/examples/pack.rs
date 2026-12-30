@@ -7,7 +7,12 @@ fn main() {
         return;
     };
     let text = std::fs::read_to_string(input).expect("lesbare Datei");
-    let file = plotter_core::gcode::bgcode::pack(&text, 60.0, "").expect("verpackt");
+    let thumbs = plotter_core::gcode::thumb::render(
+        &[],
+        &[],
+        plotter_core::geom::Rect::new(0.0, 0.0, 210.0, 148.0),
+    );
+    let file = plotter_core::gcode::bgcode::pack(&text, 60.0, "", &thumbs).expect("verpackt");
     println!("{} -> {} Byte", text.len(), file.len());
     std::fs::write(output, file).expect("geschrieben");
 }
