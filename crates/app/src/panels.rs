@@ -1,6 +1,7 @@
 //! Leisten rund um die Zeichenfläche.
 
 use crate::app::{Pane, Stage, Studio, Tool};
+use crate::canvas::ZOOM_STEP;
 use crate::session::Next;
 use crate::widgets::{
     DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
@@ -31,6 +32,7 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             file_menu(app, ui);
             edit_menu(app, ui);
+            view_menu(app, ui);
             if ui.button(text::IMPORT).on_hover_text("Strg+I").clicked() {
                 app.jobs.open_dialog(ui.ctx(), app.tolerance);
             }
@@ -153,6 +155,40 @@ fn edit_menu(app: &mut Studio, ui: &mut Ui) {
         }
         if item(ui, text::UNGROUP, "Strg+Umschalt+G", grouped(app)) {
             app.group(false);
+        }
+    });
+}
+
+fn view_menu(app: &mut Studio, ui: &mut Ui) {
+    ui.menu_button(text::VIEW, |ui| {
+        ui.set_min_width(210.0);
+        if item(ui, text::ZOOM_IN, "+", true) {
+            app.view.zoom_by(ZOOM_STEP);
+        }
+        if item(ui, text::ZOOM_OUT, "-", true) {
+            app.view.zoom_by(1.0 / ZOOM_STEP);
+        }
+        if item(ui, text::ZOOM_FIT, "F", true) {
+            app.view.fit();
+        }
+        ui.separator();
+        for (i, (stage, name)) in text::STAGES.into_iter().enumerate() {
+            let b = egui::Button::new(name)
+                .shortcut_text(format!("Strg+{}", i + 1))
+                .selected(app.stage == stage);
+            if ui.add(b).clicked() {
+                app.set_stage(stage);
+            }
+        }
+        if app.stage == Stage::Calibrate {
+            return;
+        }
+        ui.separator();
+        for (i, name) in text::VIEWS.into_iter().enumerate() {
+            let b = egui::Button::new(name).selected(app.panes.len() == i + 1);
+            if ui.add(b).clicked() {
+                app.set_pane_count(i + 1);
+            }
         }
     });
 }
@@ -614,7 +650,7 @@ fn adjust(app: &mut Studio, ui: &mut Ui) {
             Threshold::Off => {}
             Threshold::Otsu => {
                 row(ui, text::THRESHOLD_VALUE, |ui| {
-                    ui.label(threshold.map_or_else(String::new, |t| format!("{t:.2}")));
+                    ui.label(threshold.map_or_else(String::new, |t| text::number(t.into(), 2)));
                 });
             }
             Threshold::Fixed(t) => {

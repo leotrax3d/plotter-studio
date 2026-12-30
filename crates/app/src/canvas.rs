@@ -41,6 +41,11 @@ pub struct View {
     cursor: Option<Point>,
 }
 
+const ZOOM_MIN: f64 = 0.2;
+const ZOOM_MAX: f64 = 200.0;
+/// Ein Schritt über Taste oder Menü
+pub const ZOOM_STEP: f64 = 1.25;
+
 impl Default for View {
     fn default() -> Self {
         Self {
@@ -56,6 +61,12 @@ impl Default for View {
 impl View {
     pub fn status(&self) -> (Option<Point>, f64) {
         (self.cursor, self.zoom)
+    }
+
+    /// Vergrößert um die Mitte der Ansicht.
+    pub fn zoom_by(&mut self, factor: f64) {
+        self.zoom = (self.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.fit = false;
     }
 
     pub fn fit(&mut self) {
@@ -225,7 +236,7 @@ fn navigate(app: &mut Studio, ui: &egui::Ui, r: &egui::Response) -> Map {
         let (w, h) = (f64::from(r.rect.width()), f64::from(r.rect.height()));
         v.zoom = ((w - 60.0) / bed.width())
             .min((h - 60.0) / bed.height())
-            .clamp(0.2, 200.0);
+            .clamp(ZOOM_MIN, ZOOM_MAX);
     }
     let mut map = Map {
         mid: r.rect.center(),
@@ -238,7 +249,7 @@ fn navigate(app: &mut Studio, ui: &egui::Ui, r: &egui::Response) -> Map {
         if (factor - 1.0).abs() > 1e-6 {
             // Der Punkt unter dem Zeiger bleibt stehen.
             let before = map.point(p);
-            map.zoom = (map.zoom * factor).clamp(0.2, 200.0);
+            map.zoom = (map.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
             map.center = map.center + (before - map.point(p));
         }
     }

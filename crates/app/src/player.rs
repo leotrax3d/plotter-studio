@@ -28,7 +28,7 @@ impl Player {
         (self.time, self.playing) = (None, false);
     }
 
-    fn toggle(&mut self) {
+    pub(crate) fn toggle(&mut self) {
         self.playing = !self.playing;
         if self.playing && self.time.is_none() {
             self.time = Some(0.0);

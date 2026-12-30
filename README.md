@@ -2,21 +2,48 @@
 
 Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebauten Prusa Core One.
 
-> In Arbeit. Es fehlen noch fertige Builds für Windows und Linux.
+![Foto als Strichzeichnung](docs/linien.png)
 
-- **Import:** SVG, PNG, JPEG, WebP, BMP
-- **Bild zu Linien:** Zeichnung (Umrisse und Striche entlang der Form), Konturen,
-  Mittellinie, Schraffur, Wellen, Punkte, Flowfield
+- **Import:** SVG, PNG, JPEG, WebP, BMP über Dialog, Ablegen oder Zwischenablage
+- **Bild zu Linien:** Zeichnung, Konturen, Mittellinie, Schraffur, Wellen, Punkte, Flowfield,
+  mit Vorlagen und Linienglättung
+- **Pinsel:** Bildteile ausblenden oder dichter zeichnen
+- **SVG-Flächen** schraffieren, Verdecktes bleibt frei
 - **Zeichnen:** Freihand, Linie, Rechteck, Ellipse, Text mit Einlinien-Schrift
-- **Linienglättung** gegen Treppen aus groben Bildern, abschaltbar
-- **Geteilte Ansicht** mit bis zu drei Schritten nebeneinander
-- **Export** als `.gcode` oder `.bgcode`
-- **Mehrere Stifte** mit Pause zum Kassettenwechsel, Farbauszug nach Stiften
-- **Wegoptimierung, Simulation** aus dem fertigen G-Code, Prüfung vor jedem Export
+- **Mehrere Stifte:** Pause zum Kassettenwechsel, Farbauszug, Passermarken, Versatz je Stift
+- **Vorschau** aus dem fertigen G-Code, Wegoptimierung, Prüfung vor jedem Export
+- **Testlauf** mit angehobenem Stift, **Fortsetzen** ab einer beliebigen Stelle
+- **Export** als `.gcode` oder `.bgcode` mit Vorschaubild
 
-```
-cargo run --release -p plotter-studio
-```
+| Pinsel | Flächen | Vorschau |
+| --- | --- | --- |
+| ![](docs/pinsel.png) | ![](docs/flaechen.png) | ![](docs/vorschau.png) |
+
+## Installieren
+
+- **Windows:** `plotter-studio-windows-x86_64.exe` starten. Keine Installation, keine Adminrechte.
+- **Linux:** Archiv entpacken und `plotter-studio` starten, oder mit `./install.sh` für den
+  eigenen Benutzer einrichten.
+- **Selbst bauen:** `cargo build --release -p plotter-studio`
+
+Die Programme baut `.github/workflows/ci.yml` bei jedem Push. Ein Tag wie `v0.1.0` legt eine
+Veröffentlichung an.
+
+## Tasten
+
+| Taste | Wirkung |
+| --- | --- |
+| Strg+1 bis Strg+5 | Bild, Linien, Stifte, Vorschau, Export |
+| V B L R E T P | Auswählen, Freihand, Linie, Rechteck, Ellipse, Text, Pinsel |
+| Leertaste + Ziehen | Ansicht verschieben |
+| + − F | vergrößern, verkleinern, einpassen |
+| Pfeile, mit Umschalt | Auswahl um 1 mm, 10 mm verschieben |
+| Strg+Klick, Umschalt+Klick | Auswahl erweitern |
+| Strg+A, Strg+D, Entf | alles auswählen, duplizieren, löschen |
+| Strg+G, Strg+Umschalt+G | gruppieren, Gruppe lösen |
+| Strg+Z, Strg+Umschalt+Z | rückgängig, wiederholen |
+| K | Vorschau abspielen, anhalten |
+| Strg+N O S I E | neu, öffnen, speichern, importieren, G-Code speichern |
 
 ## Vor jedem Start am Drucker
 
@@ -47,6 +74,12 @@ Geprüft im Quellcode der Prusa-Firmware-Buddy 9.2.0 (`cf37f49`).
 | `M84 S120`, `M84` | Timeout wieder auf Standard, Motoren aus |
 
 `M601` wird nicht verwendet, weil es selbst das Bett absenkt, parkt und zurückfährt.
+
+## Fortsetzen nach einem Abbruch
+
+In der Vorschau den letzten gezeichneten Strich anklicken und „Rest speichern …“ wählen. Die
+neue Datei beginnt wieder mit dem Homing, also vorher die Kassette abnehmen. Das Blatt darf
+sich nicht bewegt haben.
 
 ## Bekannte Grenzen
 

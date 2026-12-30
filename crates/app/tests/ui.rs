@@ -578,6 +578,27 @@ fn vorlagen_und_flaechen() {
     assert!(!s.current_export().unwrap().report.blocked());
 }
 
+#[test]
+fn ansicht_ueber_tasten() {
+    let mut h = with_rosette();
+    let zoom = |h: &Harness<'_, Studio>| h.state().view.status().1;
+    h.key_press(Key::F);
+    h.run_steps(2);
+    let before = zoom(&h);
+    h.key_press(Key::Plus);
+    h.run_steps(2);
+    assert!((zoom(&h) / before - 1.25).abs() < 1e-6);
+    h.key_press(Key::F);
+    h.run_steps(2);
+    assert!((zoom(&h) - before).abs() < 1e-6, "{before} {}", zoom(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num4);
+    settle(&mut h);
+    assert_eq!(h.state().stage, Stage::Preview);
+    h.key_press(Key::K);
+    h.run_steps(2);
+    assert!(h.state().player.playing);
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]

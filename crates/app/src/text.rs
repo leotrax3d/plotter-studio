@@ -171,6 +171,10 @@ pub const PRESET_NAMES: [&str; 5] = [
     "Nur Umrisse",
     "Kupferstich",
 ];
+pub const ZOOM_IN: &str = "Vergrößern";
+pub const ZOOM_OUT: &str = "Verkleinern";
+pub const ZOOM_FIT: &str = "Einpassen";
+pub const START_FAILED: &str = "Das Fenster ließ sich nicht öffnen. Plotter-Studio braucht eine Grafikkarte mit OpenGL 2.1 oder neuer. Aktualisiere den Grafiktreiber und starte neu.";
 pub const SELECT_ALL: &str = "Alles auswählen";
 pub const GROUP: &str = "Gruppieren";
 pub const UNGROUP: &str = "Gruppe lösen";
@@ -313,20 +317,44 @@ pub fn calibration_file(s: Step) -> &'static str {
     }
 }
 
+/// Zahl mit Dezimalkomma, ohne „-0“
+pub fn number(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    let zero = !s.contains(|c: char| ('1'..='9').contains(&c));
+    let s = if zero { s.trim_start_matches('-') } else { &s };
+    s.replace('.', ",")
+}
+
+fn signed(v: f64, decimals: usize) -> String {
+    let s = number(v, decimals);
+    let plus = v > 0.0 && s.contains(|c: char| ('1'..='9').contains(&c));
+    if plus { format!("+{s}") } else { s }
+}
+
+/// Eingabe mit Komma oder Punkt
+pub fn parse_number(s: &str) -> Option<f64> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    s.replace(',', ".").replace('−', "-").parse().ok()
+}
+
 pub fn cal_heights(n: usize, first: f64, last: f64) -> String {
-    format!("{n} Striche, Z {first:.2} bis {last:.2}")
+    format!(
+        "{n} Striche, Z {} bis {}",
+        number(first, 2),
+        number(last, 2)
+    )
 }
 
 pub fn z(z: f64) -> String {
-    format!("{z:.2} mm")
+    format!("{} mm", number(z, 2))
 }
 
 pub fn xy(x: f64, y: f64) -> String {
-    format!("X {x:.2}   Y {y:.2}")
+    format!("X {}   Y {}", number(x, 2), number(y, 2))
 }
 
 pub fn percent(x: f64, y: f64) -> String {
-    format!("X {x:+.2} %   Y {y:+.2} %")
+    format!("X {} %   Y {} %", signed(x, 2), signed(y, 2))
 }
 
 pub fn profile_loaded(name: &str) -> String {
@@ -400,7 +428,7 @@ pub fn dimensions(w: f64, h: f64) -> String {
 }
 
 pub fn cursor(x: f64, y: f64) -> String {
-    format!("X {x:.1}   Y {y:.1} mm")
+    format!("X {}   Y {} mm", number(x, 1), number(y, 1))
 }
 
 /// 100 % entsprechen 96 Bildpunkten je Zoll.
@@ -418,7 +446,7 @@ pub fn clock(t: f64, total: f64) -> String {
 }
 
 pub fn metres(mm: f64) -> String {
-    format!("{:.2} m", mm / 1000.0)
+    format!("{} m", number(mm / 1000.0, 2))
 }
 
 pub fn bigger_than_bed(bw: f64, bh: f64, w: f64, h: f64) -> String {
@@ -430,7 +458,7 @@ pub fn bigger_than_area(w: f64, h: f64) -> String {
 }
 
 pub fn heights(down: f64, up: f64) -> String {
-    format!("unten {down:.2}   oben {up:.2}")
+    format!("unten {}   oben {}", number(down, 2), number(up, 2))
 }
 
 pub fn image_error(name: &str, e: &ImageError) -> String {
@@ -526,15 +554,15 @@ pub fn issue(k: &IssueKind) -> String {
         K::TimeoutNotDisabled => "Vor dem Warten fehlt M84 S0. Sonst könnten die Motoren abschalten und der Nullpunkt ginge verloren.".into(),
         K::MotorsOff => "Die Motoren werden abgeschaltet, bevor alles fertig ist. M84 darf erst nach dem Abnehmen der Kassette kommen.".into(),
         K::PauseCount { expected, found } => format!("Es sind {found} Bedienhinweise (M0) statt {expected}. Nötig ist einer pro Stift und einer zum Abnehmen."),
-        K::PauseTooLow { z, min } => format!("Beim Kassettenwechsel steht das Bett bei Z {z:.1} statt mindestens Z {min:.1}."),
+        K::PauseTooLow { z, min } => format!("Beim Kassettenwechsel steht das Bett bei Z {} statt mindestens Z {}.", number(*z, 1), number(*min, 1)),
         K::PauseWrongPlace => "Der Kassettenwechsel findet nicht an der eingestellten Wechselposition statt.".into(),
         K::MoveAfterEnd => "Nach dem Abnehmen der Kassette darf keine Fahrt mehr kommen.".into(),
-        K::NozzleOutside { x, y } => format!("Die Düse würde ihren Bereich verlassen (X {x:.1}, Y {y:.1}). Verschiebe oder verkleinere das Objekt."),
-        K::PenOutside { x, y } => format!("Der Stift würde die Zeichenfläche verlassen (X {x:.1}, Y {y:.1}). Verschiebe oder verkleinere das Objekt."),
-        K::ZRange { z } => format!("Z {z:.1} liegt über dem größten Z des Druckers."),
-        K::TooLow { z } => format!("Z {z:.2} liegt unter 1 mm. Die Düse käme dem Bett zu nahe. Prüfe Kontakthöhe und Z-Korrektur."),
-        K::TooMuchPress { press, limit } => format!("Der Stift würde {press:.1} mm unter den Kontaktpunkt gedrückt. Ab {limit:.1} mm ist Schluss."),
-        K::HighPress { press } => format!("Der Stift wird {press:.1} mm unter den Kontaktpunkt gedrückt. Mehr als 3 mm belasten Feder und Papier."),
+        K::NozzleOutside { x, y } => format!("Die Düse würde ihren Bereich verlassen (X {}, Y {}). Verschiebe oder verkleinere das Objekt.", number(*x, 1), number(*y, 1)),
+        K::PenOutside { x, y } => format!("Der Stift würde die Zeichenfläche verlassen (X {}, Y {}). Verschiebe oder verkleinere das Objekt.", number(*x, 1), number(*y, 1)),
+        K::ZRange { z } => format!("Z {} liegt über dem größten Z des Druckers.", number(*z, 1)),
+        K::TooLow { z } => format!("Z {} liegt unter 1 mm. Die Düse käme dem Bett zu nahe. Prüfe Kontakthöhe und Z-Korrektur.", number(*z, 2)),
+        K::TooMuchPress { press, limit } => format!("Der Stift würde {} mm unter den Kontaktpunkt gedrückt. Ab {} mm ist Schluss.", number(*press, 1), number(*limit, 1)),
+        K::HighPress { press } => format!("Der Stift wird {} mm unter den Kontaktpunkt gedrückt. Mehr als 3 mm belasten Feder und Papier.", number(*press, 1)),
         K::TravelPenDown => "Leerfahrt mit abgesenktem Stift. Erst muss Z hoch, dann X/Y.".into(),
         K::DiagonalZ => "X/Y und Z bewegen sich gleichzeitig. Trenne das in zwei Befehle.".into(),
         K::UnknownPosition => "Fahrt ohne bekannte Ausgangsposition. Nach G28 zuerst Z, dann X und Y zusammen angeben.".into(),
@@ -544,5 +572,21 @@ pub fn issue(k: &IssueKind) -> String {
         K::ChangeTooLow { min } => format!("Zum Wechseln muss das Bett mindestens auf Z {min:.0} abgesenkt werden."),
         K::BadSettings => "Die Maße im Druckerprofil ergeben keine gültige Zeichenfläche.".into(),
         K::OffPaper => "Einige Striche liegen neben dem Blatt.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zahlen_mit_komma() {
+        assert_eq!(number(1234.5, 2), "1234,50");
+        assert_eq!(number(-0.001, 2), "0,00");
+        assert_eq!(number(-0.5, 1), "-0,5");
+        assert_eq!(percent(0.0, 1.234), "X 0,00 %   Y +1,23 %");
+        assert_eq!(parse_number(" 3,5 "), Some(3.5));
+        assert_eq!(parse_number("-0.25"), Some(-0.25));
+        assert_eq!(parse_number("abc"), None);
     }
 }

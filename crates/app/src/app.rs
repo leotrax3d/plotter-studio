@@ -1,7 +1,7 @@
 //! Zustand der App und Ablauf eines Bildes.
 
 use crate::calibrate::Calibration;
-use crate::canvas::View;
+use crate::canvas::{View, ZOOM_STEP};
 use crate::jobs::{Done, GcodeFile, Jobs};
 use crate::player::Player;
 use crate::session::{Next, Session};
@@ -101,7 +101,7 @@ pub struct Studio {
     pub presets: Vec<Preset>,
     /// Name der Vorlage, die gerade gespeichert wird
     pub(crate) preset_name: Option<String>,
-    pub(crate) view: View,
+    pub view: View,
     /// Felder der geteilten Ansicht. Das aktive steht in `stage` und `view`.
     pub(crate) panes: Vec<Pane>,
     pub(crate) active: usize,
@@ -1030,6 +1030,24 @@ impl Studio {
         }
         if hit(Modifiers::COMMAND, Key::E) {
             self.save_gcode(ctx);
+        }
+        for (key, factor) in [
+            (Key::Plus, ZOOM_STEP),
+            (Key::Equals, ZOOM_STEP),
+            (Key::Minus, 1.0 / ZOOM_STEP),
+        ] {
+            if hit(Modifiers::NONE, key) {
+                self.view.zoom_by(factor);
+            }
+        }
+        let numbers = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+        for (key, (stage, _)) in numbers.into_iter().zip(text::STAGES) {
+            if hit(Modifiers::COMMAND, key) {
+                self.set_stage(stage);
+            }
+        }
+        if self.stages().any(|s| s == Stage::Preview) && hit(Modifiers::NONE, Key::K) {
+            self.player.toggle();
         }
         if hit(Modifiers::NONE, Key::F) {
             self.view.fit();

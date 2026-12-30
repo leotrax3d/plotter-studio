@@ -1,7 +1,7 @@
 //! Bausteine der Eigenschaftsleisten.
 
 use crate::app::Tool;
-use crate::theme;
+use crate::{text, theme};
 use eframe::egui::{
     self, Align2, Color32, DragValue, FontId, Pos2, Rect, Response, Sense, Shape, Slider, Stroke,
     StrokeKind, Ui, pos2, vec2,
@@ -105,11 +105,18 @@ pub const MM_S2: Unit = Unit {
     decimals: 0,
 };
 
+fn comma(v: f64, decimals: RangeInclusive<usize>) -> String {
+    let s = egui::emath::format_with_decimals_in_range(v, decimals);
+    s.replace('.', ",")
+}
+
 fn field(ui: &mut Ui, w: f32, prefix: &str, v: &mut f64, r: RangeInclusive<f64>, u: &Unit) -> bool {
     let d = DragValue::new(v)
         .range(r)
         .speed(u.speed)
         .max_decimals(u.decimals)
+        .custom_formatter(comma)
+        .custom_parser(text::parse_number)
         .prefix(prefix)
         .suffix(u.suffix);
     ui.add_sized([w, HEIGHT], d).changed()
@@ -152,7 +159,11 @@ pub fn slider<N: egui::emath::Numeric>(
     row(ui, label, |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(40.0);
         ui.spacing_mut().interact_size.x = 64.0;
-        let s = Slider::new(v, range).max_decimals(decimals).suffix(suffix);
+        let s = Slider::new(v, range)
+            .max_decimals(decimals)
+            .custom_formatter(comma)
+            .custom_parser(text::parse_number)
+            .suffix(suffix);
         ui.add(s).changed()
     })
 }

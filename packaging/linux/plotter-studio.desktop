@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Plotter-Studio
+Comment=Bilder und Vektorgrafiken als G-Code für den Stiftplotter
+Exec=plotter-studio
+Icon=plotter-studio
+Categories=Graphics;VectorGraphics;
+StartupWMClass=plotter-studio
