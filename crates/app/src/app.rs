@@ -3,13 +3,14 @@
 use crate::calibrate::Calibration;
 use crate::canvas::View;
 use crate::jobs::{Done, Jobs};
+use crate::player::Player;
 use crate::session::{Next, Session};
-use crate::{canvas, panels, text};
+use crate::{canvas, panels, player, text};
 use eframe::egui::{
     self, ColorImage, Key, KeyboardShortcut, Modifiers, TextureHandle, TextureOptions,
 };
 use plotter_core::doc::{Generated, ImageSource, Layer, Project};
-use plotter_core::gcode::Export;
+use plotter_core::gcode::{self, Export};
 use plotter_core::geom::{Polyline, Rect, bounds, pt};
 use plotter_core::method::Control;
 use plotter_core::profile::Profile;
@@ -89,7 +90,9 @@ pub struct Studio {
     /// Ebene, deren Name gerade geändert wird
     pub(crate) renaming: Option<u32>,
     export: Option<(u64, Box<Export>)>,
-    export_running: bool,
+    /// Laufende Berechnung und der Stand, zu dem sie gehört
+    exporting: Option<(u64, Control)>,
+    pub(crate) player: Player,
     pub(crate) name: String,
     pub calibration: Calibration,
     /// Ordner für Einstellungen. Ohne ihn wird nichts gemerkt.
@@ -121,7 +124,8 @@ impl Default for Studio {
             grid: 0.0,
             renaming: None,
             export: None,
-            export_running: false,
+            exporting: None,
+            player: Player::default(),
             name: text::UNTITLED.into(),
             calibration: Calibration::default(),
             config: None,
@@ -295,6 +299,7 @@ impl Studio {
     pub(crate) fn progress(&self) -> Option<f32> {
         let all = self.generating.values().map(|r| r.control.progress());
         all.reduce(f32::min)
+            .or(self.exporting.as_ref().map(|(_, c)| c.progress()))
     }
 
     /// Startet fehlende Berechnungen und bricht überholte ab.
@@ -527,8 +532,11 @@ impl Studio {
                 }
                 Done::ReadFailed { name, error } => self.error(text::read_failed(&name, &error)),
                 Done::Export { revision, export } => {
-                    self.export_running = false;
-                    self.export = Some((revision, export));
+                    self.exporting = None;
+                    if let Some(e) = export {
+                        self.export = Some((revision, e));
+                        self.player.stop();
+                    }
                 }
                 Done::Profile { name, result } => match result {
                     Ok(p) => self.use_profile(*p),
@@ -552,24 +560,40 @@ impl Studio {
         }
     }
 
-    /// Immer nur ein Lauf gleichzeitig. Ist sein Ergebnis veraltet, folgt der nächste.
+    /// Immer nur ein Lauf gleichzeitig. Ein überholter wird abgebrochen, dann folgt der nächste.
     fn update_export(&mut self, ctx: &egui::Context) {
-        if self.export_running || self.lines_pending() || self.current_export().is_some() {
+        if let Some((revision, control)) = &self.exporting {
+            if *revision != self.revision {
+                control.cancel();
+            }
             return;
         }
-        self.export_running = true;
+        if self.lines_pending()
+            || self.current_export().is_some()
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        let control = Control::default();
+        self.exporting = Some((self.revision, control.clone()));
         let project = self.project.clone();
         let calibration = (self.stage == Stage::Calibrate).then_some(self.calibration);
-        // Testdateien müssen nicht aufs eingestellte Blatt passen.
-        let paper = calibration.is_none().then(|| project.paper.rect());
-        self.jobs.export(
-            ctx,
-            self.revision,
-            project.profile.clone(),
-            move || calibration.map_or_else(|| project.jobs(), |c| c.jobs(&project)),
-            paper,
-            now(),
-        );
+        let date = now();
+        self.jobs.export(ctx, self.revision, move || {
+            let p = &project.profile;
+            match calibration {
+                // Testdateien bleiben, wie sie sind, und müssen nicht aufs Blatt passen.
+                Some(c) => Ok(gcode::export(p, &c.jobs(&project), None, &date)),
+                None => gcode::export_optimized(
+                    p,
+                    project.jobs(),
+                    &project.optimize,
+                    Some(project.paper.rect()),
+                    &date,
+                    &control,
+                ),
+            }
+        });
     }
 
     fn input(&mut self, ctx: &egui::Context) {
@@ -660,6 +684,7 @@ impl Studio {
         self.input(&ctx);
         panels::top(self, ui);
         panels::bottom(self, ui);
+        player::show(self, ui);
         panels::left(self, ui);
         panels::right(self, ui);
         canvas::show(self, ui);

@@ -5,6 +5,7 @@ mod calibrate;
 mod canvas;
 mod jobs;
 mod panels;
+mod player;
 mod session;
 pub mod text;
 pub mod theme;

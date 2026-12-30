@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Sense, Shape,
     Stroke, StrokeKind, pos2, vec2,
 };
+use plotter_core::gcode::coords::nozzle_to_pen;
 use plotter_core::geom::{Point, Polyline, Rect, pt};
 
 #[derive(Debug, Clone, Copy)]
@@ -475,17 +476,53 @@ fn preview(app: &Studio, painter: &Painter, map: Map) {
     let Some(e) = app.last_export() else {
         return;
     };
+    let until = app.player.time.filter(|_| app.stage == Stage::Preview);
+    let end = until.unwrap_or(f64::INFINITY);
+    let here = until.and_then(|t| e.trace.position(t));
+    let offset = app.project.profile.offset;
+    let pen_at = here.map(|p| nozzle_to_pen(pt(p.x, p.y), offset));
     for s in &e.trace.strokes {
+        let done = s.times.partition_point(|&t| t <= end);
+        if done == 0 {
+            break;
+        }
         let (color, width) = e
             .pens
             .get(s.pen)
             .map_or(([0; 3], 0.5), |p| (p.color, p.width));
-        polyline(painter, map, &s.points, pen_stroke(color, width, map));
+        let stroke = pen_stroke(color, width, map);
+        if done == s.points.len() {
+            polyline(painter, map, &s.points, stroke);
+        } else {
+            let mut part = s.points[..done].to_vec();
+            part.extend(pen_at);
+            polyline(painter, map, &part, stroke);
+        }
     }
     if app.show_travel {
-        for &(a, b) in &e.trace.travels {
+        for (&(a, b), &(from, to)) in e.trace.travels.iter().zip(&e.trace.travel_times) {
+            if from > end {
+                break;
+            }
+            let b = if to > end { pen_at.unwrap_or(b) } else { b };
             painter.line_segment([map.pos(a), map.pos(b)], Stroke::new(1.0, theme::TRAVEL));
         }
+    }
+    if let (Some(p), Some(pen)) = (here, pen_at) {
+        // Gefüllt heißt abgesenkt. Das Kreuz ist die Düse.
+        let at = map.pos(pen);
+        let ring = Stroke::new(2.0, theme::ACCENT);
+        if p.z < app.project.profile.z_up() - 0.5 {
+            painter.circle_filled(at, 5.0, theme::ACCENT);
+        }
+        painter.circle_stroke(at, 7.0, ring);
+        let n = map.pos(pt(p.x, p.y));
+        let thin = Stroke::new(1.0, theme::MUTED);
+        painter.line_segment([n - vec2(6.0, 0.0), n + vec2(6.0, 0.0)], thin);
+        painter.line_segment([n - vec2(0.0, 6.0), n + vec2(0.0, 6.0)], thin);
+    }
+    if until.is_some() {
+        return;
     }
     // Kreise helfen beim Suchen, viele davon verdecken nur.
     let few = e.report.marks.len() <= 20;

@@ -277,3 +277,37 @@ fn farbname_kann_nichts_einschleusen() {
 fn ohne_linien_kein_export() {
     assert!(run(&Profile::default(), &[]).report.blocked());
 }
+
+#[test]
+fn optimiert_und_zeitlich_abspielbar() {
+    use plotter_core::gcode::export_optimized;
+    use plotter_core::method::Control;
+    let p = Profile::default();
+    // Lange Striche, abwechselnd weit auseinander
+    let lines: Vec<Polyline> = (0..40)
+        .map(|i| {
+            let y = 20.0 + f64::from((i * 17) % 40) * 3.0;
+            vec![pt(40.0, y), pt(200.0, y)]
+        })
+        .collect();
+    let job = PenJob {
+        lines,
+        ..PenJob::new(Pen::default())
+    };
+    let s = plotter_core::optimize::Settings::default();
+    let e = export_optimized(&p, vec![job], &s, None, "", &Control::default()).unwrap();
+    assert!(!e.report.blocked(), "{:?}", e.report.issues);
+    let (before, after) = (e.before.unwrap(), e.trace.stats());
+    assert!((before.draw - after.draw).abs() < 0.1);
+    assert!(after.travel < before.travel * 0.2 && after.time < before.time);
+    assert_eq!(after.lifts, 40);
+
+    for s in &e.trace.strokes {
+        assert_eq!(s.points.len(), s.times.len());
+        assert!(s.times.is_sorted());
+        let there = e.trace.position(s.times[1]).unwrap();
+        let pen = pt(there.x, there.y) + p.offset;
+        assert!(pen.dist(s.points[1]) < 0.01 && there.z <= p.z_up());
+    }
+    assert_eq!(e.trace.position(-1.0), None);
+}

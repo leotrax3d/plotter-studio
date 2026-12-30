@@ -10,7 +10,6 @@ use crate::{calibrate, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
 use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
-use plotter_core::geom::length;
 use plotter_core::method::{Method, contour, hatch};
 use plotter_core::profile::Profile;
 use plotter_core::raster::{Adjust, Threshold};
@@ -672,21 +671,66 @@ fn preview(app: &mut Studio, ui: &mut Ui) {
     section(ui, text::DISPLAY, |ui| {
         check(ui, &mut app.show_travel, text::SHOW_TRAVEL);
     });
+    if let Some(e) = app.last_export() {
+        section(ui, text::SEQUENCE, |ui| {
+            let times = e.trace.pen_times(e.pens.len());
+            for (i, (p, (_, time))) in e.pens.iter().zip(times).enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new(text::CHANGE).small().color(theme::ACCENT));
+                }
+                ui.horizontal(|ui| {
+                    swatch(ui, p.color);
+                    ui.label(&p.name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        muted(ui, format_duration(time));
+                    });
+                });
+            }
+        });
+    }
+    let o = &mut app.project.optimize;
+    let before = *o;
+    section(ui, text::OPTIMIZE, |ui| {
+        check(ui, &mut o.order, text::ORDER);
+        check(ui, &mut o.dedup, text::DEDUP);
+        value(ui, text::JOIN, &mut o.join, 0.0..=5.0, &FINE);
+        value(ui, text::SIMPLIFY, &mut o.simplify, 0.0..=1.0, &FINE);
+        value(ui, text::MIN_LENGTH, &mut o.min_length, 0.0..=20.0, &FINE);
+    });
+    if app.project.optimize != before {
+        app.touch();
+    }
     section(ui, text::STATS, |ui| {
-        let Some(e) = app.current_export() else {
-            progress(app, ui);
+        // Während einer Neuberechnung bleiben die alten Zahlen blass stehen.
+        let current = app.current_export().is_some();
+        let Some(e) = app.last_export() else {
             return;
         };
-        let draw: f64 = e.trace.strokes.iter().map(|s| length(&s.points)).sum();
-        let travel: f64 = e.trace.travels.iter().map(|(a, b)| a.dist(*b)).sum();
-        for (label, value) in [
-            (text::STAT_DRAW, text::metres(draw)),
-            (text::STAT_TRAVEL, text::metres(travel)),
-            (text::STAT_LIFTS, e.trace.strokes.len().to_string()),
-            (text::STAT_TIME, format_duration(e.trace.total_time())),
-        ] {
-            row(ui, label, |ui| ui.label(value));
-        }
+        let (a, b) = (e.before.unwrap_or_default(), e.trace.stats());
+        let color = if current { theme::TEXT } else { theme::MUTED };
+        let mut line = |label: &str, cells: [String; 2], strong: Color32| {
+            row(ui, label, |ui| {
+                let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                for (cell, color) in cells.into_iter().zip([theme::MUTED, strong]) {
+                    let layout = Layout::right_to_left(Align::Center);
+                    ui.allocate_ui_with_layout(egui::vec2(w, 18.0), layout, |ui| {
+                        ui.set_min_width(w);
+                        ui.label(RichText::new(cell).color(color));
+                    });
+                }
+            });
+        };
+        line("", text::BEFORE_AFTER.map(String::from), theme::MUTED);
+        let metres = [a, b].map(|s| text::metres(s.draw));
+        line(text::STAT_DRAW, metres, color);
+        let metres = [a, b].map(|s| text::metres(s.travel));
+        line(text::STAT_TRAVEL, metres, color);
+        line(text::STAT_LIFTS, [a, b].map(|s| s.lifts.to_string()), color);
+        line(
+            text::STAT_TIME,
+            [a, b].map(|s| format_duration(s.time)),
+            color,
+        );
     });
 }
 

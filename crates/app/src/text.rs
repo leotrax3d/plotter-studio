@@ -126,6 +126,16 @@ pub const SPEED: &str = "Tempo";
 
 pub const DISPLAY: &str = "Anzeige";
 pub const SHOW_TRAVEL: &str = "Leerfahrten";
+pub const PLAY: &str = "Abspielen";
+pub const PAUSE: &str = "Pause";
+pub const TIMELINE: &str = "Zeitleiste";
+pub const TEMPOS: [(u32, &str); 4] = [(1, "1×"), (5, "5×"), (20, "20×"), (100, "100×")];
+pub const SEQUENCE: &str = "Ablauf";
+pub const OPTIMIZE: &str = "Wegoptimierung";
+pub const ORDER: &str = "Reihenfolge optimieren";
+pub const DEDUP: &str = "Doppelte Linien entfernen";
+pub const JOIN: &str = "Verbinden bis";
+pub const BEFORE_AFTER: [&str; 2] = ["Vorher", "Nachher"];
 pub const STATS: &str = "Statistik";
 pub const STAT_DRAW: &str = "Zeichenweg";
 pub const STAT_TRAVEL: &str = "Leerweg";
@@ -298,6 +308,14 @@ pub fn cursor(x: f64, y: f64) -> String {
 /// 100 % entsprechen 96 Bildpunkten je Zoll.
 pub fn zoom(px_per_mm: f64) -> String {
     format!("{:.0} %", px_per_mm * 25.4 / 96.0 * 100.0)
+}
+
+pub fn clock(t: f64, total: f64) -> String {
+    let f = |s: f64| {
+        let s = s.max(0.0) as u64;
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    };
+    format!("{} / {}", f(t), f(total))
 }
 
 pub fn metres(mm: f64) -> String {

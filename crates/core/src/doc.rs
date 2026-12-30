@@ -2,6 +2,7 @@
 
 use crate::geom::{Placement, Point, Polyline, Rect, bounds, pt};
 use crate::method::{Cancelled, Control, Field, Method, run};
+use crate::optimize;
 use crate::profile::Profile;
 use crate::raster::{Adjust, Gray, Picture, output_size, process};
 use serde::{Deserialize, Serialize};
@@ -323,6 +324,7 @@ pub struct Project {
     pub layers: Vec<Layer>,
     /// Stifte selbsttätig von hell nach dunkel ordnen
     pub light_first: bool,
+    pub optimize: optimize::Settings,
 }
 
 impl Default for Project {
@@ -333,6 +335,7 @@ impl Default for Project {
             pens: vec![Pen::default()],
             layers: Vec::new(),
             light_first: true,
+            optimize: optimize::Settings::default(),
         }
     }
 }
@@ -358,6 +361,7 @@ impl Project {
         self.paper == o.paper
             && self.pens == o.pens
             && self.light_first == o.light_first
+            && self.optimize == o.optimize
             && self.layers.len() == o.layers.len()
             && self.layers.iter().zip(&o.layers).all(|(a, b)| a.same(b))
     }

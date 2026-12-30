@@ -2,7 +2,7 @@
 
 use super::coords::nozzle_to_pen;
 use super::parse::Command;
-use crate::geom::{Point, Polyline, pt};
+use crate::geom::{Point, Polyline, length, pt};
 use crate::profile::Profile;
 
 /// Rundungsspielraum für Vergleiche von G-Code-Zahlen
@@ -70,9 +70,22 @@ pub struct Stroke {
     /// Index des Stifts in Zeichenreihenfolge
     pub pen: usize,
     pub points: Polyline,
+    /// Zeitpunkt, zu dem jeder Punkt erreicht ist
+    pub times: Vec<f64>,
     /// Tiefste Düsenhöhe
     pub z: f64,
     pub line: usize,
+}
+
+/// Kennzahlen einer Datei
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Stats {
+    /// mm
+    pub draw: f64,
+    pub travel: f64,
+    pub lifts: usize,
+    /// Sekunden, ohne Wartezeit beim Kassettenwechsel
+    pub time: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,6 +94,8 @@ pub struct Trace {
     /// In Stiftkoordinaten
     pub strokes: Vec<Stroke>,
     pub travels: Vec<(Point, Point)>,
+    /// Beginn und Ende jeder Leerfahrt
+    pub travel_times: Vec<(f64, f64)>,
 }
 
 impl Trace {
@@ -98,6 +113,43 @@ impl Trace {
         self.moves.last().map_or(0.0, |m| m.start_time + m.duration)
     }
 
+    pub fn stats(&self) -> Stats {
+        Stats {
+            draw: self.strokes.iter().map(|s| length(&s.points)).sum(),
+            travel: self.travels.iter().map(|(a, b)| a.dist(*b)).sum(),
+            lifts: self.strokes.len(),
+            time: self.total_time(),
+        }
+    }
+
+    /// Beginn und Dauer je Stift, ab dem Einsetzen seiner Kassette
+    pub fn pen_times(&self, pens: usize) -> Vec<(f64, f64)> {
+        let at = |pauses: usize| {
+            let i = self.moves.partition_point(|m| m.pauses < pauses);
+            let next = self.moves.get(i).map(|m| m.start_time);
+            next.unwrap_or_else(|| self.total_time())
+        };
+        (1..=pens).map(|i| (at(i), at(i + 1) - at(i))).collect()
+    }
+
+    /// Düse zu einem Zeitpunkt. `None`, solange die Lage nach dem Homing unbekannt ist.
+    pub fn position(&self, time: f64) -> Option<Pos> {
+        let i = self.moves.partition_point(|m| m.start_time <= time);
+        let m = self.moves.get(i.checked_sub(1)?)?;
+        let t = if m.duration > 0.0 {
+            ((time - m.start_time) / m.duration).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mix = |a: f64, b: f64| if a.is_finite() { a + (b - a) * t } else { b };
+        let p = Pos {
+            x: mix(m.from.x, m.to.x),
+            y: mix(m.from.y, m.to.y),
+            z: mix(m.from.z, m.to.z),
+        };
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    }
+
     fn collect_strokes(&mut self, profile: &Profile, pen_z: &[PenZ]) {
         let pen_at = |p: Pos| nozzle_to_pen(pt(p.x, p.y), profile.offset);
         let mut current: Option<Stroke> = None;
@@ -113,6 +165,7 @@ impl Trace {
                 current = Some(Stroke {
                     pen,
                     points: vec![pen_at(m.from)],
+                    times: vec![m.start_time],
                     z: m.to.z,
                     line: m.line,
                 });
@@ -124,9 +177,14 @@ impl Trace {
             }
             if m.moves_xy() {
                 match &mut current {
-                    Some(s) => s.points.push(pen_at(m.to)),
+                    Some(s) => {
+                        s.points.push(pen_at(m.to));
+                        s.times.push(m.start_time + m.duration);
+                    }
                     None if m.from.x.is_finite() && m.from.y.is_finite() => {
                         self.travels.push((pen_at(m.from), pen_at(m.to)));
+                        self.travel_times
+                            .push((m.start_time, m.start_time + m.duration));
                     }
                     None => {}
                 }

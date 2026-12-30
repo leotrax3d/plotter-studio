@@ -43,7 +43,8 @@ fn importieren_und_exportieren() {
     assert_eq!(s.project.layers.len(), 2);
     let e = s.current_export().expect("aktuell");
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
-    assert_eq!(e.trace.strokes.len(), 9 + 12);
+    assert_eq!(e.before.unwrap().lifts, 9 + 12);
+    assert!(e.trace.strokes.len() <= 9 + 12, "{}", e.trace.strokes.len());
 }
 
 #[test]
@@ -291,6 +292,23 @@ fn absturz_und_wiederherstellung() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn optimieren_und_abspielen() {
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    h.state_mut().set_stage(Stage::Preview);
+    settle(&mut h);
+    let e = h.state().current_export().unwrap();
+    let (before, after) = (e.before.unwrap(), e.trace.stats());
+    assert!(after.travel < before.travel && after.time < before.time);
+    h.get_by_label(text::PLAY).click();
+    h.run_steps(5);
+    h.get_by_label(text::PAUSE).click();
+    h.run_steps(3);
+    h.get_by_label(text::PLAY);
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -324,6 +342,22 @@ fn bildschirmfotos() {
     }
     h.state_mut().set_stage(Stage::Pens);
     shot(&mut h, "stifte.png");
+    let mut h = app();
+    for (name, color) in &text::PEN_COLORS[..2] {
+        h.state_mut().project.add_pen((*name).into(), *color);
+    }
+    h.event(egui::Event::Paste(ROSETTE.into()));
+    settle(&mut h);
+    for (i, l) in h.state_mut().project.layers.iter_mut().enumerate() {
+        l.pen = i as u32 + 2;
+    }
+    h.state_mut().touch();
+    h.state_mut().set_stage(Stage::Preview);
+    settle(&mut h);
+    h.get_by_label(text::PLAY).click();
+    h.run_steps(110);
+    h.get_by_label(text::PAUSE).click();
+    shot(&mut h, "simulation.png");
     let mut h = app();
     h.state_mut().set_stage(Stage::Calibrate);
     shot(&mut h, "einmessen.png");

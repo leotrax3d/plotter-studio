@@ -204,6 +204,8 @@ pub enum Icon {
     Up,
     Down,
     Plus,
+    Play,
+    Pause,
     /// Senkrecht? und Lage 0, 1, 2
     Align(bool, usize),
 }
@@ -268,6 +270,17 @@ fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, s: Stroke) {
             p.line_segment([c + vec2(0.0, 4.5 * k), c + vec2(0.0, -4.5 * k)], s);
             let tip = [vec2(-3.5, -1.0), vec2(0.0, -4.5), vec2(3.5, -1.0)];
             p.line(tip.map(|v| c + vec2(v.x, v.y * k)).to_vec(), s);
+        }
+        Icon::Play => {
+            let tip = [vec2(-3.5, -5.0), vec2(5.0, 0.0), vec2(-3.5, 5.0)];
+            let points = tip.map(|v| c + v).to_vec();
+            p.add(Shape::convex_polygon(points, s.color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            for x in [-2.8, 2.8] {
+                let bar = Rect::from_center_size(c + vec2(x, 0.0), vec2(2.8, 10.0));
+                p.rect_filled(bar, 0.5, s.color);
+            }
         }
         Icon::Plus => {
             p.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], s);

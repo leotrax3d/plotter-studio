@@ -22,3 +22,7 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = true
+
+# Rechenarbeit auch beim Entwickeln flüssig
+[profile.dev.package.plotter-core]
+opt-level = 2

@@ -8,9 +8,13 @@ pub mod trace;
 
 use crate::doc::{Pen, PenJob};
 use crate::geom::Rect;
+use crate::method::{Cancelled, Control};
+use crate::optimize::{self, optimize};
 use crate::profile::Profile;
 use check::{CheckContext, Report};
-use trace::Trace;
+use rayon::prelude::*;
+use std::time::Duration;
+use trace::{Stats, Trace};
 
 /// Fertige Datei samt dem, was beim Einlesen herauskam.
 #[derive(Debug, Clone)]
@@ -20,6 +24,8 @@ pub struct Export {
     pub report: Report,
     /// Stifte in Zeichenreihenfolge, passend zu [`trace::Stroke::pen`]
     pub pens: Vec<Pen>,
+    /// Kennzahlen ohne Wegoptimierung
+    pub before: Option<Stats>,
 }
 
 /// Erzeugt die Datei, liest sie wieder ein und prüft sie.
@@ -34,7 +40,36 @@ pub fn export(profile: &Profile, jobs: &[PenJob], paper: Option<Rect>, date: &st
         trace,
         report,
         pens: jobs.iter().map(|j| j.pen.clone()).collect(),
+        before: None,
     }
+}
+
+/// Rechenzeit je Stift für die Feinarbeit an der Reihenfolge
+const ORDER_LIMIT: Duration = Duration::from_secs(2);
+
+/// Wie [`export`], vorher werden die Wege optimiert.
+pub fn export_optimized(
+    profile: &Profile,
+    mut jobs: Vec<PenJob>,
+    settings: &optimize::Settings,
+    paper: Option<Rect>,
+    date: &str,
+    ctl: &Control,
+) -> Result<Export, Cancelled> {
+    ctl.check()?;
+    let raw = emit::generate(profile, &jobs, date, None);
+    let before = inspect(profile, &jobs, paper, &raw).1.stats();
+    let home = coords::nozzle_to_pen(profile.change_pos, profile.offset);
+    jobs.par_iter_mut().try_for_each(|job| {
+        let lines = std::mem::take(&mut job.lines);
+        job.lines = optimize(lines, settings, home, ORDER_LIMIT, ctl)?;
+        Ok(())
+    })?;
+    jobs.retain(|j| !j.lines.is_empty());
+    ctl.check()?;
+    let mut e = export(profile, &jobs, paper, date);
+    e.before = Some(before);
+    Ok(e)
 }
 
 /// Liest beliebigen G-Code ein und prüft ihn gegen Profil und geplante Linien.

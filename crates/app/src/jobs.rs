@@ -1,9 +1,8 @@
 //! Hintergrundarbeit. Ergebnisse kommen über einen Kanal zurück.
 
 use eframe::egui::{self, ColorImage};
-use plotter_core::doc::{Generated, ImageSource, PenJob, Project};
-use plotter_core::gcode::{self, Export};
-use plotter_core::geom::Rect;
+use plotter_core::doc::{Generated, ImageSource, Project};
+use plotter_core::gcode::Export;
 use plotter_core::method::{Cancelled, Control};
 use plotter_core::profile::Profile;
 use plotter_core::raster::{ImageError, Picture};
@@ -34,7 +33,8 @@ pub enum Done {
     },
     Export {
         revision: u64,
-        export: Box<Export>,
+        /// `None` nach Abbruch
+        export: Option<Box<Export>>,
     },
     Saved(Result<PathBuf, String>),
     Profile {
@@ -181,14 +181,11 @@ impl Jobs {
         &mut self,
         ctx: &egui::Context,
         revision: u64,
-        profile: Profile,
-        jobs: impl FnOnce() -> Vec<PenJob> + Send + 'static,
-        paper: Option<Rect>,
-        date: String,
+        make: impl FnOnce() -> Result<Export, Cancelled> + Send + 'static,
     ) {
         self.spawn(ctx, move || Done::Export {
             revision,
-            export: Box::new(gcode::export(&profile, &jobs(), paper, &date)),
+            export: make().ok().map(Box::new),
         });
     }
 
