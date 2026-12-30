@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, ColorImage};
 use plotter_core::doc::{Generated, ImageSource, Project};
-use plotter_core::gcode::Export;
+use plotter_core::gcode::{Export, bgcode};
 use plotter_core::method::{Cancelled, Control};
 use plotter_core::profile::Profile;
 use plotter_core::raster::{ImageError, Picture};
@@ -260,20 +260,74 @@ impl Jobs {
         });
     }
 
-    pub fn save(&mut self, ctx: &egui::Context, name: String, content: String) {
+    pub fn save(&mut self, ctx: &egui::Context, name: String, file: GcodeFile) {
         self.spawn(ctx, move || {
-            let Some(mut path) = rfd::FileDialog::new()
-                .add_filter("G-Code", &["gcode"])
-                .set_file_name(name)
-                .save_file()
-            else {
+            let mut kinds = [("G-Code", "gcode"), ("Binärer G-Code", "bgcode")];
+            if file.binary {
+                kinds.reverse();
+            }
+            let mut dialog = rfd::FileDialog::new();
+            for (label, ext) in kinds {
+                dialog = dialog.add_filter(label, &[ext]);
+            }
+            let name = format!("{name}.{}", kinds[0].1);
+            let Some(mut path) = dialog.set_file_name(name).save_file() else {
                 return Done::Cancelled;
             };
             if path.extension().is_none() {
-                path.set_extension("gcode");
+                path.set_extension(kinds[0].1);
             }
-            let result = std::fs::write(&path, content);
-            Done::Saved(result.map(|()| path).map_err(|e| e.to_string()))
+            Done::Saved(file.write(&path).map(|()| path))
         });
+    }
+}
+
+/// Fertiger, geprüfter G-Code auf dem Weg in eine Datei
+pub struct GcodeFile {
+    pub text: String,
+    pub seconds: f64,
+    /// Vorschlag für das Format. Es entscheidet die Endung der Datei.
+    pub binary: bool,
+}
+
+impl GcodeFile {
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+        let packed;
+        let data = if ext == "bgcode" || ext == "bgc" {
+            packed = bgcode::pack(&self.text, self.seconds, &crate::app::now())
+                .ok_or(crate::text::PACK_FAILED)?;
+            &packed
+        } else {
+            self.text.as_bytes()
+        };
+        store::write_atomic(path, data).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endung_bestimmt_das_format() {
+        let file = GcodeFile {
+            text: "G90\nM84\n".repeat(50),
+            seconds: 5.0,
+            binary: false,
+        };
+        let dir = std::env::temp_dir().join(format!("plotter-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.gcode", "b.bgcode", "c.BGC"] {
+            let path = dir.join(name);
+            file.write(&path).unwrap();
+            let data = std::fs::read(&path).unwrap();
+            let text = match name {
+                "a.gcode" => data,
+                _ => bgcode::unpack(&data).unwrap(),
+            };
+            assert_eq!(text, file.text.as_bytes());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

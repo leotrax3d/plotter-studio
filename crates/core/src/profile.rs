@@ -69,6 +69,9 @@ pub struct Profile {
     pub start_code: String,
     pub change_code: String,
     pub end_code: String,
+    /// Bevorzugt als `.bgcode` speichern
+    #[serde(default)]
+    pub binary: bool,
 }
 
 impl Default for Profile {
@@ -93,6 +96,7 @@ impl Default for Profile {
             start_code: DEFAULT_START.into(),
             change_code: DEFAULT_CHANGE.into(),
             end_code: DEFAULT_END.into(),
+            binary: false,
         }
     }
 }

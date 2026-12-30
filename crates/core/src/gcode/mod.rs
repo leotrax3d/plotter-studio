@@ -1,5 +1,6 @@
 //! G-Code: erzeugen, einlesen, prüfen.
 
+pub mod bgcode;
 pub mod check;
 pub mod coords;
 pub mod emit;

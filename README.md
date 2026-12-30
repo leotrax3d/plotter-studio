@@ -8,6 +8,9 @@ Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebaut
 - **Bild zu Linien:** Zeichnung (Umrisse und Striche entlang der Form), Konturen,
   Mittellinie, Schraffur, Wellen, Punkte, Flowfield
 - **Zeichnen:** Freihand, Linie, Rechteck, Ellipse, Text mit Einlinien-Schrift
+- **Linienglättung** gegen Treppen aus groben Bildern, abschaltbar
+- **Geteilte Ansicht** mit bis zu drei Schritten nebeneinander
+- **Export** als `.gcode` oder `.bgcode`
 - **Mehrere Stifte** mit Pause zum Kassettenwechsel, Farbauszug nach Stiften
 - **Wegoptimierung, Simulation** aus dem fertigen G-Code, Prüfung vor jedem Export
 

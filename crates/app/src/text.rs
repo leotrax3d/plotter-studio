@@ -195,6 +195,10 @@ pub const STAT_TIME: &str = "Dauer";
 
 pub const REPORT: &str = "Prüfung";
 pub const ALL_GOOD: &str = "Keine Fehler";
+pub const FORMAT: &str = "Format";
+pub const FILE_FORMATS: [(bool, &str); 2] = [(false, ".gcode"), (true, ".bgcode")];
+pub const PACK_FAILED: &str =
+    "Die .bgcode-Datei war fehlerhaft und wurde nicht gespeichert. Bitte als .gcode speichern.";
 pub const SAVE_GCODE: &str = "G-Code speichern …";
 
 pub const PROFILE_TABS: [(usize, &str); 3] = [(0, "Drucker"), (1, "Vorlagen"), (2, "Profile")];

@@ -2,7 +2,7 @@
 
 use crate::calibrate::Calibration;
 use crate::canvas::View;
-use crate::jobs::{Done, Jobs};
+use crate::jobs::{Done, GcodeFile, Jobs};
 use crate::player::Player;
 use crate::session::{Next, Session};
 use crate::{canvas, panels, player, text};
@@ -171,7 +171,7 @@ impl Default for Studio {
     }
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     let t = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]");
     t.format(&format).unwrap_or_default()
@@ -643,13 +643,17 @@ impl Studio {
             }
             return;
         }
-        let content = e.gcode.clone();
-        let name = if self.stage == Stage::Calibrate {
-            text::calibration_file(self.calibration.step)
-        } else {
-            &self.name
+        let content = GcodeFile {
+            text: e.gcode.clone(),
+            seconds: e.trace.total_time(),
+            binary: self.project.profile.binary,
         };
-        self.jobs.save(ctx, format!("{name}.gcode"), content);
+        let name = if self.stage == Stage::Calibrate {
+            text::calibration_file(self.calibration.step).to_string()
+        } else {
+            self.name.clone()
+        };
+        self.jobs.save(ctx, name, content);
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {

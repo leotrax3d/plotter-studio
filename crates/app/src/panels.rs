@@ -911,6 +911,7 @@ fn preview(app: &mut Studio, ui: &mut Ui) {
 
 pub(crate) fn report(app: &mut Studio, ui: &mut Ui) {
     let mut save = false;
+    let mut binary = app.project.profile.binary;
     section(ui, text::REPORT, |ui| {
         let Some(e) = app.current_export() else {
             progress(app, ui);
@@ -939,10 +940,15 @@ pub(crate) fn report(app: &mut Studio, ui: &mut Ui) {
             }
         }
         ui.add_space(4.0);
+        row(ui, text::FORMAT, |ui| {
+            segments(ui, &mut binary, &text::FILE_FORMATS);
+        });
         save = wide_button(ui, text::SAVE_GCODE, true, ok)
             .on_hover_text("Strg+E")
             .clicked();
     });
+    // Ändert den G-Code nicht, also keine Neuberechnung.
+    app.project.profile.binary = binary;
     if save {
         let ctx = ui.ctx().clone();
         app.save_gcode(&ctx);
