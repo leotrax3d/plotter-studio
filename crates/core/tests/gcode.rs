@@ -1,0 +1,279 @@
+//! Sicherheitsregeln, geprüft am fertigen G-Code.
+
+use plotter_core::doc::{Pen, PenJob};
+use plotter_core::gcode::check::{IssueKind, Report, Severity};
+use plotter_core::gcode::{Export, export, inspect, parse};
+use plotter_core::geom::{Polyline, pt};
+use plotter_core::profile::Profile;
+
+fn jobs() -> Vec<PenJob> {
+    let wave: Polyline = (0..200)
+        .map(|i| {
+            let t = f64::from(i) * 0.1;
+            pt(30.0 + t * 7.123_456, 90.0 + 40.0 * t.sin())
+        })
+        .collect();
+    let pen = |id, name: &str| Pen {
+        id,
+        name: name.into(),
+        ..Pen::default()
+    };
+    vec![
+        PenJob {
+            pen: pen(1, "Grün"),
+            lines: vec![
+                vec![pt(100.0, 100.0), pt(150.0, 100.0)],
+                wave,
+                vec![pt(60.0, 60.0)],
+            ],
+        },
+        PenJob {
+            pen: Pen {
+                z_offset: 0.4,
+                ..pen(2, "Schwarz")
+            },
+            lines: vec![vec![pt(12.0, 1.0), pt(250.0, 181.0)]],
+        },
+    ]
+}
+
+fn run(p: &Profile, j: &[PenJob]) -> Export {
+    export(p, j, None, "2026-01-01")
+}
+
+fn recheck(gcode: &str) -> Report {
+    inspect(&Profile::default(), &jobs(), None, gcode).0
+}
+
+fn has(r: &Report, f: impl Fn(&IssueKind) -> bool) -> bool {
+    r.blocked()
+        && r.issues
+            .iter()
+            .any(|i| f(&i.kind) && i.kind.severity() == Severity::Error)
+}
+
+#[test]
+fn standard_ist_sauber() {
+    let e = run(&Profile::default(), &jobs());
+    assert_eq!(e.report.issues, vec![], "{}", e.gcode);
+    assert!(e.trace.total_time() > 10.0);
+}
+
+#[test]
+fn versatz_im_gcode() {
+    let e = run(&Profile::default(), &jobs());
+    assert!(e.gcode.contains("G0 X88 Y139 F"), "{}", e.gcode);
+}
+
+#[test]
+fn kein_homing_nach_dem_ersten_hinweis() {
+    let e = run(&Profile::default(), &jobs());
+    let cmds = parse::parse(&e.gcode);
+    let first = cmds.iter().position(|c| c.is('M', 0)).unwrap();
+    let homing = |c: &parse::Command| c.is('G', 28) || c.is('G', 29);
+    assert!(cmds[..first].iter().any(homing));
+    assert!(!cmds[first..].iter().any(homing));
+    assert_eq!(cmds.iter().filter(|c| c.is('M', 0)).count(), 3);
+    assert!(cmds[first].raw.contains("kalt") && cmds[first].raw.contains("Gruen"));
+}
+
+#[test]
+fn nie_heizen_nie_extrudieren() {
+    let e = run(&Profile::default(), &jobs());
+    for c in parse::parse(&e.gcode) {
+        assert_eq!(c.word('E'), None);
+        if c.is('M', 104) || c.is('M', 140) {
+            assert_eq!(c.word('S'), Some(0.0));
+        }
+        assert!(!c.is('M', 109) && !c.is('M', 190));
+    }
+}
+
+#[test]
+fn leerfahrten_nur_oben() {
+    let p = Profile::default();
+    let e = run(&p, &jobs());
+    let mut seen = 0;
+    for m in e.trace.moves.iter().filter(|m| m.rapid && m.moves_xy()) {
+        assert!(m.from.z >= p.z_up() && !m.moves_z(), "{m:?}");
+        seen += 1;
+    }
+    assert!(seen > 5);
+}
+
+#[test]
+fn einlesen_ergibt_dieselben_linien() {
+    let j = jobs();
+    let e = run(&Profile::default(), &j);
+    let planned: Vec<_> = j.iter().flat_map(|j| &j.lines).collect();
+    assert_eq!(planned.len(), e.trace.strokes.len());
+    for (a, b) in planned.iter().zip(&e.trace.strokes) {
+        assert_eq!(a.len(), b.points.len());
+        for (p, q) in a.iter().zip(&b.points) {
+            assert!(p.dist(*q) <= 0.01);
+        }
+    }
+    assert_eq!(e.trace.strokes[3].pen, 1);
+}
+
+#[test]
+fn ausserhalb_blockiert() {
+    for (p, nozzle) in [
+        (pt(11.0, 50.0), true),
+        (pt(251.0, 50.0), false),
+        (pt(50.0, 0.5), true),
+        (pt(50.0, 182.0), true),
+    ] {
+        let mut j = jobs();
+        j[0].lines.push(vec![pt(100.0, 100.0), p]);
+        let r = run(&Profile::default(), &j).report;
+        assert!(
+            has(&r, |k| matches!(k, IssueKind::PenOutside { .. })),
+            "{p:?}"
+        );
+        assert_eq!(
+            has(&r, |k| matches!(k, IssueKind::NozzleOutside { .. })),
+            nozzle,
+            "{p:?}"
+        );
+        assert!(r.marks.iter().any(|m| m.1.dist(p) < 0.01));
+    }
+    let mut j = jobs();
+    j[0].lines.push(vec![pt(f64::NAN, 50.0), pt(60.0, 50.0)]);
+    assert!(run(&Profile::default(), &j).report.blocked());
+}
+
+#[test]
+fn manipulierte_vorlagen() {
+    use IssueKind as K;
+    type Expect = fn(&IssueKind) -> bool;
+    let cases: &[(&str, Expect)] = &[
+        ("G28", |k| *k == K::HomingAfterCassette),
+        ("g28 x", |k| *k == K::HomingAfterCassette),
+        ("N5 G028", |k| *k == K::HomingAfterCassette),
+        ("G29 P1", |k| *k == K::HomingAfterCassette),
+        ("M104 S200", |k| *k == K::Heating),
+        ("M109 R200", |k| *k == K::Heating),
+        ("M140 S60", |k| *k == K::Heating),
+        ("M104 S0 T200", |k| *k == K::Heating),
+        ("M191 S40", |k| *k == K::Heating),
+        ("G1 E5 F300", |k| *k == K::Extrusion),
+        ("G91", |k| *k == K::RelativeMode),
+        ("G92 X0", |k| *k == K::NotAllowed),
+        ("M600", |k| *k == K::NotAllowed),
+        ("M601", |k| *k == K::NotAllowed),
+        ("G27", |k| *k == K::NotAllowed),
+        ("G2 X50 Y50 I5 J5", |k| *k == K::NotAllowed),
+        ("T1", |k| *k == K::NotAllowed),
+        ("G1 X{unbekannt}", |k| *k == K::Malformed),
+        ("G1 Z0.5 F600", |k| matches!(k, K::TooLow { .. })),
+        ("G1 Z300 F600", |k| matches!(k, K::ZRange { .. })),
+        ("G0 X100 Y10 F600", |k| matches!(k, K::NozzleOutside { .. })),
+        ("G1 X50 Y100 Z50 F600", |k| *k == K::DiagonalZ),
+        ("G1 X50 F90000", |k| *k == K::BadFeed),
+        ("G1 Z3 F600\nG1 X100 F600\nG1 Z60", |k| *k == K::LinesDiffer),
+        ("G1 Z3 F600\nG0 X100 F600\nG1 Z60", |k| {
+            *k == K::TravelPenDown
+        }),
+        ("G1 Z5 F600\nG1 X100 F600\nG1 Z60", |k| {
+            *k == K::TravelPenDown
+        }),
+        ("M0 Hallo", |k| matches!(k, K::PauseCount { .. })),
+    ];
+    for (code, expect) in cases {
+        let end = Profile::default().end_code;
+        let p = Profile {
+            end_code: format!("G1 Z60 F600\n{code}\n{end}"),
+            ..Profile::default()
+        };
+        let r = run(&p, &jobs()).report;
+        assert!(has(&r, expect), "{code}: {:?}", r.issues);
+    }
+    // Auch ganz am Ende, nach dem Abnehmen
+    let p = Profile {
+        end_code: format!("{}G28\n", Profile::default().end_code),
+        ..Profile::default()
+    };
+    assert!(has(&run(&p, &jobs()).report, |k| *k == K::HomingAfterCassette));
+}
+
+#[test]
+fn fehlende_schritte() {
+    use IssueKind as K;
+    let good = run(&Profile::default(), &jobs()).gcode;
+    type Expect = fn(&IssueKind) -> bool;
+    let cases: &[(&str, Expect)] = &[
+        ("M862.3 P \"COREONE\"", |k| *k == K::NoModelCheck),
+        ("M104 S0", |k| *k == K::HeatersNotOff),
+        ("M140 S0", |k| *k == K::HeatersNotOff),
+        ("G90", |k| *k == K::NoAbsoluteMode),
+        ("M84 S0", |k| *k == K::TimeoutNotDisabled),
+        ("G28", |k| *k == K::NoHoming),
+        ("M0 Duese", |k| matches!(k, K::PauseCount { .. })),
+    ];
+    for (start, expect) in cases {
+        let mut removed = false;
+        let bad: String = good
+            .lines()
+            .filter(|l| {
+                let hit = !removed && l.starts_with(start);
+                removed |= hit;
+                !hit
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(removed);
+        let r = recheck(&bad);
+        assert!(has(&r, expect), "ohne {start}: {:?}", r.issues);
+    }
+    // Motoren vor dem letzten Hinweis aus
+    let r = recheck(&good.replace("G0 X125 Y60 F7200\nM400", "G0 X125 Y60 F7200\nM84"));
+    assert!(has(&r, |k| *k == K::MotorsOff));
+    // Bett beim Wechsel zu hoch
+    let r = recheck(&good.replace("G1 Z60", "G1 Z30"));
+    assert!(has(&r, |k| matches!(k, K::PauseTooLow { .. })));
+}
+
+#[test]
+fn andruck() {
+    let press = |press| {
+        let p = Profile {
+            contact_z: 8.0,
+            press,
+            ..Profile::default()
+        };
+        run(&p, &jobs()).report
+    };
+    assert_eq!(press(3.0).issues, vec![]);
+    let r = press(3.5);
+    assert!(!r.blocked() && r.warnings().count() == 1);
+    assert!(has(&press(5.0), |k| matches!(
+        k,
+        IssueKind::TooMuchPress { .. }
+    )));
+    // Z unter 1 mm
+    let p = Profile {
+        contact_z: 2.0,
+        press: 1.5,
+        ..Profile::default()
+    };
+    assert!(has(&run(&p, &jobs()).report, |k| matches!(
+        k,
+        IssueKind::TooLow { .. }
+    )));
+}
+
+#[test]
+fn farbname_kann_nichts_einschleusen() {
+    let mut j = jobs();
+    j[0].pen.name = "Rot\nG28\n; {farbe}*".into();
+    let e = run(&Profile::default(), &j);
+    assert!(!e.report.blocked(), "{:?}", e.report.issues);
+    j[0].pen.name = "ü".repeat(100);
+    assert!(!run(&Profile::default(), &j).report.blocked());
+}
+
+#[test]
+fn ohne_linien_kein_export() {
+    assert!(run(&Profile::default(), &[]).report.blocked());
+}

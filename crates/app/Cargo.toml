@@ -1,0 +1,15 @@
+[package]
+name = "plotter-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+plotter-core.workspace = true
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18"
+time = { version = "0.3.55", features = ["local-offset", "formatting", "macros"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot"] }

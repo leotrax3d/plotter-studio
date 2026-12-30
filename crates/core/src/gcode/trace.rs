@@ -1,0 +1,225 @@
+//! Fährt den eingelesenen G-Code nach: Bewegungen, Striche, Zeiten.
+
+use super::coords::nozzle_to_pen;
+use super::parse::Command;
+use crate::geom::{Point, Polyline, pt};
+use crate::profile::Profile;
+
+/// Rundungsspielraum für Vergleiche von G-Code-Zahlen
+pub const EPS: f64 = 0.002;
+
+/// Z-Höhen eines Stifts, Korrektur eingerechnet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenZ {
+    pub contact: f64,
+    pub down: f64,
+    pub up: f64,
+}
+
+impl PenZ {
+    pub fn new(p: &Profile, z_offset: f64) -> Self {
+        Self {
+            contact: p.contact_z + z_offset,
+            down: p.z_down() + z_offset,
+            up: p.z_up() + z_offset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pos {
+    /// Düse
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Eine Bewegung. Unbekannte Startachsen (nach dem Homing) sind `NaN`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Move {
+    /// Index in der Befehlsliste
+    pub command: usize,
+    pub line: usize,
+    pub rapid: bool,
+    pub from: Pos,
+    pub to: Pos,
+    /// mm/s
+    pub feed: f64,
+    /// Zahl der bisherigen Bedienhinweise (`M0`)
+    pub pauses: usize,
+    pub start_time: f64,
+    pub duration: f64,
+}
+
+impl Move {
+    pub fn moves_xy(&self) -> bool {
+        differs(self.from.x, self.to.x) || differs(self.from.y, self.to.y)
+    }
+    pub fn moves_z(&self) -> bool {
+        differs(self.from.z, self.to.z)
+    }
+}
+
+/// Unbekannt nach unbekannt ist keine Bewegung, unbekannt nach bekannt schon.
+fn differs(a: f64, b: f64) -> bool {
+    a.is_nan() != b.is_nan() || (a - b).abs() >= 1e-9
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stroke {
+    /// Index des Stifts in Zeichenreihenfolge
+    pub pen: usize,
+    pub points: Polyline,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Trace {
+    pub moves: Vec<Move>,
+    /// In Stiftkoordinaten
+    pub strokes: Vec<Stroke>,
+    pub travels: Vec<(Point, Point)>,
+}
+
+impl Trace {
+    pub fn new(commands: &[Command], profile: &Profile, pen_z: &[PenZ]) -> Self {
+        let mut t = Trace {
+            moves: moves(commands),
+            ..Trace::default()
+        };
+        plan_times(&mut t.moves, profile.accel.max(1.0));
+        t.collect_strokes(profile, pen_z);
+        t
+    }
+
+    pub fn total_time(&self) -> f64 {
+        self.moves.last().map_or(0.0, |m| m.start_time + m.duration)
+    }
+
+    fn collect_strokes(&mut self, profile: &Profile, pen_z: &[PenZ]) {
+        let pen_at = |p: Pos| nozzle_to_pen(pt(p.x, p.y), profile.offset);
+        let mut current: Option<Stroke> = None;
+        for m in &self.moves {
+            let Some(pen) = m.pauses.checked_sub(1) else {
+                continue;
+            };
+            let Some(z) = pen_z.get(pen).or(pen_z.last()) else {
+                continue;
+            };
+            let lowered = m.to.z < z.up - EPS;
+            if lowered && current.is_none() {
+                current = Some(Stroke {
+                    pen,
+                    points: vec![pen_at(m.from)],
+                    line: m.line,
+                });
+            }
+            if m.moves_xy() {
+                match &mut current {
+                    Some(s) => s.points.push(pen_at(m.to)),
+                    None if m.from.x.is_finite() && m.from.y.is_finite() => {
+                        self.travels.push((pen_at(m.from), pen_at(m.to)));
+                    }
+                    None => {}
+                }
+            }
+            if !lowered {
+                self.strokes.extend(current.take());
+            }
+        }
+        self.strokes.extend(current);
+    }
+}
+
+fn moves(commands: &[Command]) -> Vec<Move> {
+    let mut pos = Pos {
+        x: f64::NAN,
+        y: f64::NAN,
+        z: f64::NAN,
+    };
+    let mut feed = f64::NAN;
+    let mut pauses = 0;
+    let mut out = Vec::new();
+    for (i, c) in commands.iter().enumerate() {
+        if c.is('M', 0) || c.is('M', 1) {
+            pauses += 1;
+        } else if c.is('G', 28) || c.is('G', 29) {
+            // Wo der Kopf danach genau steht, legt die Firmware fest.
+            pos = Pos {
+                x: f64::NAN,
+                y: f64::NAN,
+                z: f64::NAN,
+            };
+        } else if c.is('G', 0) || c.is('G', 1) {
+            if let Some(f) = c.word('F') {
+                feed = f / 60.0;
+            }
+            let to = Pos {
+                x: c.word('X').unwrap_or(pos.x),
+                y: c.word('Y').unwrap_or(pos.y),
+                z: c.word('Z').unwrap_or(pos.z),
+            };
+            if ['X', 'Y', 'Z'].iter().any(|&w| c.word(w).is_some()) {
+                out.push(Move {
+                    command: i,
+                    line: c.line,
+                    rapid: c.is('G', 0),
+                    from: pos,
+                    to,
+                    feed,
+                    pauses,
+                    start_time: 0.0,
+                    duration: 0.0,
+                });
+            }
+            pos = to;
+        }
+    }
+    out
+}
+
+/// Schätzt Zeiten mit Beschleunigung und Abbremsen an Ecken.
+fn plan_times(moves: &mut [Move], accel: f64) {
+    let delta = |m: &Move| {
+        let d = |a: f64, b: f64| if a.is_finite() { b - a } else { 0.0 };
+        [
+            d(m.from.x, m.to.x),
+            d(m.from.y, m.to.y),
+            d(m.from.z, m.to.z),
+        ]
+    };
+    let len = |d: [f64; 3]| (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let speed = |m: &Move| if m.feed > 0.0 { m.feed } else { 1.0 };
+    let n = moves.len();
+    // Tempo an der Grenze vor Bewegung i
+    let mut v = vec![0.0f64; n + 1];
+    for i in 1..n {
+        let (a, b) = (delta(&moves[i - 1]), delta(&moves[i]));
+        let (la, lb) = (len(a), len(b));
+        if la > 1e-9 && lb > 1e-9 && moves[i].pauses == moves[i - 1].pauses {
+            let cos = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb);
+            v[i] = speed(&moves[i - 1]).min(speed(&moves[i])) * cos.max(0.0);
+        }
+    }
+    for i in 0..n {
+        let reach = (v[i] * v[i] + 2.0 * accel * len(delta(&moves[i]))).sqrt();
+        v[i + 1] = v[i + 1].min(reach);
+    }
+    for i in (0..n).rev() {
+        let reach = (v[i + 1] * v[i + 1] + 2.0 * accel * len(delta(&moves[i]))).sqrt();
+        v[i] = v[i].min(reach);
+    }
+    let mut time = 0.0;
+    for (i, m) in moves.iter_mut().enumerate() {
+        let (l, (v0, v1)) = (len(delta(m)), (v[i], v[i + 1]));
+        let peak = speed(m)
+            .min((accel * l + (v0 * v0 + v1 * v1) / 2.0).sqrt())
+            .max(v0)
+            .max(v1)
+            .max(1e-6);
+        let ramps = (2.0 * peak * peak - v0 * v0 - v1 * v1) / (2.0 * accel);
+        m.start_time = time;
+        m.duration = (2.0 * peak - v0 - v1) / accel + (l - ramps).max(0.0) / peak;
+        time += m.duration;
+    }
+}

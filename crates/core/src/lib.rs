@@ -1,0 +1,10 @@
+//! Kern von Plotter-Studio: Geometrie, Import, G-Code-Erzeugung und Prüfung.
+//!
+//! Alle Maße sind Millimeter in Stiftkoordinaten, X nach rechts, Y nach hinten.
+//! Düsenkoordinaten gibt es nur im G-Code, umgerechnet in [`gcode::coords`].
+
+pub mod doc;
+pub mod gcode;
+pub mod geom;
+pub mod profile;
+pub mod svg;
