@@ -10,7 +10,7 @@ use super::coords::nozzle_to_pen;
 use super::parse::{Code, Command};
 use super::trace::{EPS, Move, PenZ, Stroke, Trace};
 use crate::doc::PenJob;
-use crate::geom::{Point, Polyline, Rect, pt};
+use crate::geom::{Point, Rect, pt};
 use crate::profile::{MIN_Z, PRESS_WARN, Profile};
 
 /// Längster Befehl, den die Firmware annimmt (`MAX_CMD_SIZE` 96 samt Nullbyte)
@@ -135,7 +135,7 @@ pub struct CheckContext<'a> {
     /// Z-Höhen je Stift in Zeichenreihenfolge
     pub pen_z: Vec<PenZ>,
     /// Geplante Linien je Stift
-    pub planned: Vec<&'a [Polyline]>,
+    pub planned: Vec<&'a PenJob>,
     /// Blatt, um vor Strichen daneben zu warnen
     pub paper: Option<Rect>,
 }
@@ -148,7 +148,7 @@ impl<'a> CheckContext<'a> {
                 .iter()
                 .map(|j| PenZ::new(profile, j.pen.z_offset))
                 .collect(),
-            planned: jobs.iter().map(|j| j.lines.as_slice()).collect(),
+            planned: jobs.iter().collect(),
             paper,
         }
     }
@@ -408,7 +408,7 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
         m.from.z.min(m.to.z)
     };
     if m.moves_xy() && low < z.up - EPS {
-        let drawing = !m.rapid && m.pauses > 0 && (low - z.down).abs() <= EPS;
+        let drawing = !m.rapid && m.pauses > 0 && drawing_height(ctx, index, low);
         if !drawing {
             r.add(IssueKind::TravelPenDown, line, at);
         }
@@ -439,17 +439,27 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
     }
 }
 
+/// Ist das eine Höhe, auf der dieser Stift zeichnen soll?
+fn drawing_height(ctx: &CheckContext, pen: usize, z: f64) -> bool {
+    let own = &ctx.planned[pen].z;
+    if own.is_empty() {
+        (z - ctx.pen_z[pen].down).abs() <= EPS
+    } else {
+        own.iter().any(|h| (z - h).abs() <= EPS)
+    }
+}
+
 /// Der Drucker soll genau die geplanten Linien zeichnen, nicht mehr und nicht weniger.
 fn check_lines(ctx: &CheckContext, trace: &Trace, r: &mut Report) {
-    let planned = ctx
-        .planned
-        .iter()
-        .enumerate()
-        .flat_map(|(pen, lines)| lines.iter().map(move |l| (pen, l)));
+    let planned = ctx.planned.iter().enumerate().flat_map(|(pen, job)| {
+        let down = ctx.pen_z[pen].down;
+        let line = move |(i, l)| (pen, l, job.z.get(i).copied().unwrap_or(down));
+        job.lines.iter().enumerate().map(line)
+    });
     let mut strokes = trace.strokes.iter();
-    for (pen, line) in planned {
+    for (pen, line, z) in planned {
         match strokes.next() {
-            Some(s) if s.pen == pen && same_line(line, &s.points) => {}
+            Some(s) if s.pen == pen && (s.z - z).abs() <= EPS && same_line(line, &s.points) => {}
             s => {
                 let at = line.first().copied().filter(|p| p.is_finite());
                 r.add(IssueKind::LinesDiffer, s.map(|s| s.line), at);

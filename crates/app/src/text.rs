@@ -1,6 +1,8 @@
 //! Alle Texte der Oberfläche an einer Stelle.
 
+use plotter_core::calib::Step;
 use plotter_core::gcode::check::IssueKind;
+use plotter_core::store::LoadError;
 use plotter_core::svg::{SvgError, SvgNote};
 
 pub const APP: &str = "Plotter-Studio";
@@ -80,6 +82,104 @@ pub const START_CODE: &str = "Start, bis zur ersten Kassette";
 pub const CHANGE_CODE: &str = "Kassettenwechsel";
 pub const END_CODE: &str = "Ende";
 pub const PLACEHOLDERS: &str = "Platzhalter: {farbe} {z_wechsel} {wechsel_x} {wechsel_y} {z_oben} {z_unten} {f_z} {f_leer}. Die Sicherheitsprüfung gilt auch für geänderte Vorlagen.";
+
+pub const TAB_FILES: &str = "Speichern und Teilen";
+pub const PROFILE_HINT: &str = "Das aktuelle Profil wird automatisch gemerkt. Hier kannst du mehrere unter ihrem Namen ablegen oder weitergeben.";
+pub const PROFILE_STORE: &str = "Unter diesem Namen ablegen";
+pub const PROFILE_IMPORT: &str = "Aus Datei …";
+pub const PROFILE_EXPORT: &str = "In Datei …";
+pub const PROFILE_SAVED: &str = "Abgelegte Profile";
+pub const PROFILE_NONE: &str = "Noch keine.";
+pub const PROFILE_LOAD: &str = "Laden";
+pub const LAST_PROFILE: &str = "Das zuletzt benutzte Profil";
+
+pub const CALIBRATE: &str = "Einmessen";
+pub const CAL_STEPS: [(Step, &str); 4] = [
+    (Step::Height, "1 Höhe"),
+    (Step::Offset, "2 Versatz"),
+    (Step::Border, "3 Rand"),
+    (Step::Scale, "4 Maßstab"),
+];
+pub const CAL_EVALUATE: &str = "Auswertung";
+pub const CAL_APPLY: &str = "Übernehmen";
+pub const CAL_FROM: &str = "Beginn über Kontakt";
+pub const CAL_TO: &str = "Ende unter Kontakt";
+pub const CAL_STEP: &str = "Stufe";
+pub const CAL_VISIBLE: &str = "Sichtbare Striche";
+pub const CAL_MEASURED: &str = "Gemessene Mitte";
+pub const CAL_SIDES: &str = "Gemessene Kanten";
+pub const CAL_BORDER_DONE: &str = "Blieb alles frei? Dann ist die Zeichenfläche richtig eingestellt. Wenn nicht, passe unter „Drucker …“ das kleinste Y der Düse oder den Versatz an und fahre den Rand noch einmal ab.";
+pub const CAL_SCALE_OK: &str = "Der Maßstab stimmt.";
+pub const CAL_NONE_VISIBLE: &str = "Kein Strich zu sehen: Der Kontaktpunkt liegt tiefer als getestet. Senke „Kontakt bei Z“ im Druckerprofil um 1 mm und teste noch einmal.";
+pub const CAL_ALL_VISIBLE: &str = "Alle Striche zu sehen: Der Kontaktpunkt liegt höher als getestet. Erhöhe „Kontakt bei Z“ im Druckerprofil um 1 mm und teste noch einmal.";
+
+pub fn cal_intro(s: Step) -> &'static str {
+    match s {
+        Step::Height => {
+            "Der Stift zeichnet kurze Striche von links nach rechts, jeder etwas tiefer als der vorige. Zähle danach, wie viele sauber auf dem Papier zu sehen sind."
+        }
+        Step::Offset => {
+            "Der Stift zeichnet ein Kreuz. Miss seine Mitte von der linken und der vorderen Bettkante aus."
+        }
+        Step::Border => {
+            "Der Stift fährt den Rand der Zeichenfläche langsam ab, ohne das Papier zu berühren. Halte die Hand am Drehknopf und beobachte Tür, Kassette und Rahmen."
+        }
+        Step::Scale => {
+            "Der Stift zeichnet ein Quadrat mit 100 mm Kantenlänge. Miss Breite und Tiefe."
+        }
+    }
+}
+
+pub fn calibration_file(s: Step) -> &'static str {
+    match s {
+        Step::Height => "Test-1-Hoehe",
+        Step::Offset => "Test-2-Versatz",
+        Step::Border => "Test-3-Rand",
+        Step::Scale => "Test-4-Massstab",
+    }
+}
+
+pub fn cal_heights(n: usize, first: f64, last: f64) -> String {
+    format!("{n} Striche von Z {first:.2} bis Z {last:.2}")
+}
+
+pub fn cal_contact(z: f64) -> String {
+    format!("Kontakt bei Z {z:.2}")
+}
+
+pub fn cal_target(x: f64, y: f64) -> String {
+    format!("Soll: X {x:.0} mm, Y {y:.0} mm")
+}
+
+pub fn cal_offset(x: f64, y: f64) -> String {
+    format!("Neuer Versatz: X {x:.2} mm, Y {y:.2} mm")
+}
+
+pub fn cal_scale_off(x: f64, y: f64) -> String {
+    format!(
+        "Abweichung: X {x:+.2} %, Y {y:+.2} %. Prüfe zuerst, ob der Stift in der Kassette wackelt und das Blatt fest liegt. Die App gleicht den Maßstab nicht aus."
+    )
+}
+
+pub fn profile_loaded(name: &str) -> String {
+    format!("Profil „{name}“ geladen")
+}
+
+pub fn load_error(name: &str, e: &LoadError) -> String {
+    match e {
+        LoadError::Io(e) => read_failed(name, &e.to_string()),
+        LoadError::Format(e) => {
+            format!(
+                "{name} ist kein Druckerprofil oder beschädigt ({e}). Es wurde nichts geändert."
+            )
+        }
+        LoadError::TooNew => {
+            format!(
+                "{name} stammt aus einer neueren Version von Plotter-Studio. Aktualisiere die App."
+            )
+        }
+    }
+}
 
 pub const LANDSCAPE: &str = "Quer";
 

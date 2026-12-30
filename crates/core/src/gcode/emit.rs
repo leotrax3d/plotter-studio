@@ -148,7 +148,8 @@ fn draw(g: &mut String, profile: &Profile, job: &PenJob) {
         let n = pen_to_nozzle(p, profile.offset);
         (num(n.x), num(n.y))
     };
-    for line in &job.lines {
+    for (i, line) in job.lines.iter().enumerate() {
+        let down = job.z.get(i).map_or_else(|| down.clone(), |&z| num(z));
         let Some((&first, rest)) = line.split_first() else {
             continue;
         };
@@ -167,5 +168,16 @@ fn draw(g: &mut String, profile: &Profile, job: &PenJob) {
             }
         }
         let _ = writeln!(g, "G1 Z{up} F{fz}");
+    }
+    for line in &job.hover {
+        for (i, &p) in line.iter().enumerate() {
+            let (x, y) = xy(p);
+            if i == 0 {
+                let _ = writeln!(g, "G0 X{x} Y{y} F{ft}");
+                let _ = writeln!(g, "G1 Z{up} F{fz}");
+            } else {
+                let _ = writeln!(g, "G0 X{x} Y{y} F{fd}");
+            }
+        }
     }
 }

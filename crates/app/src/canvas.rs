@@ -353,18 +353,9 @@ fn preview(app: &Studio, painter: &Painter, map: Map) {
     let Some(e) = app.last_export() else {
         return;
     };
-    // Dieselbe Auswahl wie im G-Code: Stifte mit sichtbaren Linien, der Reihe nach
-    let pens: Vec<_> = app
-        .project
-        .pens
-        .iter()
-        .filter(|p| {
-            let mut layers = app.project.layers.iter();
-            layers.any(|l| l.visible && l.pen == p.id && l.lines.iter().any(|l| !l.is_empty()))
-        })
-        .collect();
     for s in &e.trace.strokes {
-        let (color, width) = pens
+        let (color, width) = e
+            .pens
             .get(s.pen)
             .map_or(([0; 3], 0.5), |p| (p.color, p.width));
         polyline(painter, map, &s.points, pen_stroke(color, width, map));
@@ -403,7 +394,7 @@ fn overlay(app: &Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter) {
             font,
             Color32::WHITE,
         );
-    } else if app.project.layers.is_empty() {
+    } else if app.project.layers.is_empty() && app.stage != Stage::Calibrate {
         let font = FontId::proportional(15.0);
         let at = r.rect.center();
         let galley = painter.layout_no_wrap(text::NO_LAYERS.into(), font, Color32::from_gray(235));

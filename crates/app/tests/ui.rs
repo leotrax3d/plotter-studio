@@ -93,6 +93,42 @@ fn loeschen_und_kaputte_datei() {
     assert!(h.state().notice.as_ref().unwrap().error);
 }
 
+#[test]
+fn einmessen_und_profil_merken() {
+    let dir = std::env::temp_dir().join(format!("plotter-studio-ui-{}", std::process::id()));
+    let start = || {
+        Harness::builder()
+            .with_size([1360.0, 860.0])
+            .with_context_setup(theme::apply)
+            .build_ui_state(
+                |ui, s: &mut Studio| s.show(ui),
+                Studio::with_config(Some(dir.clone())),
+            )
+    };
+    let mut h = start();
+    settle(&mut h);
+    h.get_by_label(text::CALIBRATE).click();
+    settle(&mut h);
+    assert_eq!(h.state().stage, Stage::Calibrate);
+    let e = h.state().current_export().unwrap();
+    assert!(!e.report.blocked(), "{:?}", e.report.issues);
+    assert_eq!(e.trace.strokes.len(), 13);
+    // 7 sichtbare Striche: der erste davon lag bei Z 4,5
+    h.state_mut().calibration.visible = 7;
+    h.run_steps(2);
+    h.get_by_label(text::CAL_APPLY).click();
+    settle(&mut h);
+    assert_eq!(h.state().project.profile.contact_z, 4.5);
+    for (_, label) in text::CAL_STEPS {
+        h.get_by_label(label).click();
+        settle(&mut h);
+        assert!(!h.state().current_export().unwrap().report.blocked());
+    }
+    drop(h);
+    assert_eq!(start().state().project.profile.contact_z, 4.5);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -116,4 +152,7 @@ fn bildschirmfotos() {
     shot(&mut h, "fehler.png");
     h.state_mut().profile_open = true;
     shot(&mut h, "profil.png");
+    let mut h = app();
+    h.state_mut().set_stage(Stage::Calibrate);
+    shot(&mut h, "einmessen.png");
 }

@@ -6,7 +6,7 @@ pub mod emit;
 pub mod parse;
 pub mod trace;
 
-use crate::doc::PenJob;
+use crate::doc::{Pen, PenJob};
 use crate::geom::Rect;
 use crate::profile::Profile;
 use check::{CheckContext, Report};
@@ -18,6 +18,8 @@ pub struct Export {
     pub gcode: String,
     pub trace: Trace,
     pub report: Report,
+    /// Stifte in Zeichenreihenfolge, passend zu [`trace::Stroke::pen`]
+    pub pens: Vec<Pen>,
 }
 
 /// Erzeugt die Datei, liest sie wieder ein und prüft sie.
@@ -31,6 +33,7 @@ pub fn export(profile: &Profile, jobs: &[PenJob], paper: Option<Rect>, date: &st
         gcode,
         trace,
         report,
+        pens: jobs.iter().map(|j| j.pen.clone()).collect(),
     }
 }
 

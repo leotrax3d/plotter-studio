@@ -1,5 +1,6 @@
 //! Zustand der App und Ablauf eines Bildes.
 
+use crate::calibrate::Calibration;
 use crate::canvas::View;
 use crate::jobs::{Done, Jobs};
 use crate::{canvas, panels, text};
@@ -7,6 +8,8 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use plotter_core::doc::{Layer, Project};
 use plotter_core::gcode::Export;
 use plotter_core::geom::{Rect, bounds, pt};
+use plotter_core::profile::Profile;
+use plotter_core::store;
 use plotter_core::svg::SvgImport;
 use std::path::PathBuf;
 
@@ -16,6 +19,7 @@ pub enum Stage {
     Image,
     Preview,
     Export,
+    Calibrate,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +44,11 @@ pub struct Studio {
     export: Option<(u64, Box<Export>)>,
     export_running: bool,
     name: String,
+    pub calibration: Calibration,
+    /// Ordner für Einstellungen. Ohne ihn wird nichts gemerkt.
+    config: Option<PathBuf>,
+    saved_profile: Profile,
+    pub(crate) profiles: Vec<(PathBuf, String)>,
 }
 
 impl Default for Studio {
@@ -59,6 +68,10 @@ impl Default for Studio {
             export: None,
             export_running: false,
             name: "Zeichnung".into(),
+            calibration: Calibration::default(),
+            config: None,
+            saved_profile: Profile::default(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -96,6 +109,86 @@ fn percent_decode(s: &str) -> String {
 }
 
 impl Studio {
+    /// Startet mit dem zuletzt benutzten Druckerprofil.
+    pub fn with_config(config: Option<PathBuf>) -> Self {
+        let mut app = Self {
+            config,
+            ..Self::default()
+        };
+        if let Some(path) = app.current_profile_path()
+            && path.exists()
+        {
+            match store::load_profile(&path) {
+                Ok(p) => app.project.profile = p,
+                Err(e) => app.error(text::load_error(text::LAST_PROFILE, &e)),
+            }
+        }
+        app.saved_profile = app.project.profile.clone();
+        app.refresh_profiles();
+        app
+    }
+
+    fn current_profile_path(&self) -> Option<PathBuf> {
+        Some(self.config.as_ref()?.join("aktuelles-profil.json"))
+    }
+
+    fn profile_dir(&self) -> Option<PathBuf> {
+        Some(self.config.as_ref()?.join("profile"))
+    }
+
+    pub(crate) fn refresh_profiles(&mut self) {
+        self.profiles = self
+            .profile_dir()
+            .map_or_else(Vec::new, |d| store::list_profiles(&d));
+    }
+
+    pub(crate) fn store_profile(&mut self) {
+        let Some(dir) = self.profile_dir() else {
+            return;
+        };
+        let p = &self.project.profile;
+        let path = dir.join(format!("{}.json", store::file_stem(&p.name)));
+        match store::save_profile(&path, p) {
+            Ok(()) => self.info(text::saved(&path)),
+            Err(e) => self.error(text::save_failed(&e.to_string())),
+        }
+        self.refresh_profiles();
+    }
+
+    pub(crate) fn load_profile(&mut self, path: &std::path::Path, name: &str) {
+        match store::load_profile(path) {
+            Ok(p) => self.use_profile(p),
+            Err(e) => self.error(text::load_error(name, &e)),
+        }
+    }
+
+    fn use_profile(&mut self, p: Profile) {
+        self.info(text::profile_loaded(&p.name));
+        self.project.profile = p;
+        self.touch();
+    }
+
+    /// Merkt sich eingemessene Werte sofort, damit sie einen Neustart überstehen.
+    fn remember_profile(&mut self, ctx: &egui::Context) {
+        if self.project.profile == self.saved_profile || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        self.saved_profile = self.project.profile.clone();
+        if let Some(path) = self.current_profile_path()
+            && let Err(e) = store::save_profile(&path, &self.saved_profile)
+        {
+            self.error(text::save_failed(&e.to_string()));
+        }
+    }
+
+    pub fn set_stage(&mut self, stage: Stage) {
+        // Beim Einmessen entsteht eine andere Datei als sonst.
+        if (stage == Stage::Calibrate) != (self.stage == Stage::Calibrate) {
+            self.touch();
+        }
+        self.stage = stage;
+    }
+
     /// Nach jeder Änderung am Projekt aufrufen.
     pub fn touch(&mut self) {
         self.revision += 1;
@@ -197,7 +290,7 @@ impl Studio {
             msg += &format!(", {}", text::svg_note(n));
         }
         self.info(msg);
-        self.stage = Stage::Image;
+        self.set_stage(Stage::Image);
         self.touch();
     }
 
@@ -208,11 +301,18 @@ impl Studio {
         if e.report.blocked() {
             let n = e.report.errors().count();
             self.error(text::blocked(n));
-            self.stage = Stage::Export;
+            if self.stage != Stage::Calibrate {
+                self.stage = Stage::Export;
+            }
             return;
         }
         let content = e.gcode.clone();
-        self.jobs.save(ctx, format!("{}.gcode", self.name), content);
+        let name = if self.stage == Stage::Calibrate {
+            text::calibration_file(self.calibration.step)
+        } else {
+            &self.name
+        };
+        self.jobs.save(ctx, format!("{name}.gcode"), content);
     }
 
     fn poll_jobs(&mut self) {
@@ -227,6 +327,10 @@ impl Studio {
                     self.export_running = false;
                     self.export = Some((revision, export));
                 }
+                Done::Profile { name, result } => match result {
+                    Ok(p) => self.use_profile(*p),
+                    Err(e) => self.error(text::load_error(&name, &e)),
+                },
                 Done::Saved(Ok(path)) => self.info(text::saved(&path)),
                 Done::Saved(Err(e)) => self.error(text::save_failed(&e)),
                 Done::Cancelled => {}
@@ -241,12 +345,15 @@ impl Studio {
         }
         self.export_running = true;
         let project = self.project.clone();
+        let calibration = (self.stage == Stage::Calibrate).then_some(self.calibration);
+        // Testdateien müssen nicht aufs eingestellte Blatt passen.
+        let paper = calibration.is_none().then(|| project.paper.rect());
         self.jobs.export(
             ctx,
             self.revision,
             project.profile.clone(),
-            move || project.jobs(),
-            self.project.paper.rect(),
+            move || calibration.map_or_else(|| project.jobs(), |c| c.jobs(&project)),
+            paper,
             now(),
         );
     }
@@ -308,6 +415,7 @@ impl Studio {
         panels::right(self, ui);
         canvas::show(self, ui);
         panels::profile_window(self, &ctx);
+        self.remember_profile(&ctx);
         self.update_export(&ctx);
     }
 }

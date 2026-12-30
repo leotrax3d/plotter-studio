@@ -70,6 +70,8 @@ pub struct Stroke {
     /// Index des Stifts in Zeichenreihenfolge
     pub pen: usize,
     pub points: Polyline,
+    /// Tiefste Düsenhöhe
+    pub z: f64,
     pub line: usize,
 }
 
@@ -111,8 +113,14 @@ impl Trace {
                 current = Some(Stroke {
                     pen,
                     points: vec![pen_at(m.from)],
+                    z: m.to.z,
                     line: m.line,
                 });
+            }
+            if let Some(s) = &mut current
+                && lowered
+            {
+                s.z = s.z.min(m.to.z);
             }
             if m.moves_xy() {
                 match &mut current {

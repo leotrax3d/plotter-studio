@@ -17,7 +17,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(Studio::default()))
+            Ok(Box::new(Studio::with_config(
+                plotter_core::store::config_dir(),
+            )))
         }),
     )
 }

@@ -20,19 +20,19 @@ fn jobs() -> Vec<PenJob> {
     };
     vec![
         PenJob {
-            pen: pen(1, "Grün"),
             lines: vec![
                 vec![pt(100.0, 100.0), pt(150.0, 100.0)],
                 wave,
                 vec![pt(60.0, 60.0)],
             ],
+            ..PenJob::new(pen(1, "Grün"))
         },
         PenJob {
-            pen: Pen {
+            lines: vec![vec![pt(12.0, 1.0), pt(250.0, 181.0)]],
+            ..PenJob::new(Pen {
                 z_offset: 0.4,
                 ..pen(2, "Schwarz")
-            },
-            lines: vec![vec![pt(12.0, 1.0), pt(250.0, 181.0)]],
+            })
         },
     ]
 }

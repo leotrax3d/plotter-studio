@@ -1,14 +1,14 @@
 //! Leisten und Einstellungen rund um die Zeichenfläche.
 
 use crate::app::{Stage, Studio};
-use crate::{text, theme};
+use crate::{calibrate, text, theme};
 use eframe::egui::{self, Align, DragValue, Layout, Panel, RichText, ScrollArea};
 use plotter_core::gcode::emit::format_duration;
 use plotter_core::geom::length;
 use plotter_core::profile::Profile;
 use std::ops::RangeInclusive;
 
-fn heading(ui: &mut egui::Ui, title: &str) {
+pub(crate) fn heading(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
     ui.label(RichText::new(title).strong().size(14.0));
 }
@@ -17,7 +17,7 @@ fn mm(ui: &mut egui::Ui, v: &mut f64, range: RangeInclusive<f64>) -> bool {
     number(ui, v, range, " mm", 0.5)
 }
 
-fn number(
+pub(crate) fn number(
     ui: &mut egui::Ui,
     v: &mut f64,
     range: RangeInclusive<f64>,
@@ -33,7 +33,7 @@ fn number(
 }
 
 /// Beschriftung links, Eingabe rechts.
-fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+pub(crate) fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).color(theme::MUTED));
         // Der Name macht die Eingaben für Bildschirmleser verständlich.
@@ -57,12 +57,16 @@ pub fn top(app: &mut Studio, ui: &mut egui::Ui) {
             ] {
                 let label = RichText::new(label).size(14.0);
                 if ui.selectable_label(app.stage == stage, label).clicked() {
-                    app.stage = stage;
+                    app.set_stage(stage);
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(text::PROFILE).clicked() {
                     app.profile_open = true;
+                }
+                let on = app.stage == Stage::Calibrate;
+                if ui.selectable_label(on, text::CALIBRATE).clicked() {
+                    app.set_stage(if on { Stage::Image } else { Stage::Calibrate });
                 }
                 if ui.button(text::FIT).on_hover_text("F").clicked() {
                     app.view.fit();
@@ -88,7 +92,7 @@ pub fn bottom(app: &mut Studio, ui: &mut egui::Ui) {
                     None => {
                         ui.label(text::STALE);
                     }
-                    Some(_) if app.project.layers.is_empty() => {}
+                    Some(_) if app.project.layers.is_empty() && app.stage != Stage::Calibrate => {}
                     Some(e) if e.report.blocked() => {
                         let t = text::blocked(e.report.errors().count());
                         ui.label(RichText::new(t).color(theme::ERROR));
@@ -117,6 +121,7 @@ pub fn left(app: &mut Studio, ui: &mut egui::Ui) {
             heading(ui, text::LAYERS);
             let mut delete = None;
             let mut changed = false;
+            let mut open_image = false;
             ScrollArea::vertical().show(ui, |ui| {
                 // Oben liegt, was zuletzt gezeichnet wird.
                 for l in app.project.layers.iter_mut().rev() {
@@ -133,13 +138,16 @@ pub fn left(app: &mut Studio, ui: &mut egui::Ui) {
                                 let b = egui::Button::selectable(on, l.name.as_str()).truncate();
                                 if ui.add(b).clicked() {
                                     app.selected = Some(l.id);
-                                    app.stage = Stage::Image;
+                                    open_image = true;
                                 }
                             });
                         });
                     });
                 }
             });
+            if open_image {
+                app.set_stage(Stage::Image);
+            }
             if changed {
                 app.touch();
             }
@@ -164,6 +172,7 @@ pub fn right(app: &mut Studio, ui: &mut egui::Ui) {
                 }
                 Stage::Preview => stats(app, ui),
                 Stage::Export => report(app, ui),
+                Stage::Calibrate => calibrate::show(app, ui),
             });
         });
 }
@@ -324,7 +333,7 @@ fn stats(app: &mut Studio, ui: &mut egui::Ui) {
     }
 }
 
-fn report(app: &mut Studio, ui: &mut egui::Ui) {
+pub(crate) fn report(app: &mut Studio, ui: &mut egui::Ui) {
     heading(ui, text::REPORT);
     let Some(e) = app.current_export() else {
         ui.label(text::STALE);
@@ -385,21 +394,24 @@ pub fn profile_window(app: &mut Studio, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut app.profile_tab, 0, text::TAB_MACHINE);
             ui.selectable_value(&mut app.profile_tab, 1, text::TAB_TEMPLATES);
+            ui.selectable_value(&mut app.profile_tab, 2, text::TAB_FILES);
         });
         ui.separator();
-        let p = &mut app.project.profile;
         let height = (ui.ctx().content_rect().height() - 220.0).max(200.0);
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
-            changed = if app.profile_tab == 0 {
-                machine(p, ui)
-            } else {
-                templates(p, ui)
+            changed = match app.profile_tab {
+                0 => machine(&mut app.project.profile, ui),
+                1 => templates(&mut app.project.profile, ui),
+                _ => {
+                    profile_files(app, ui);
+                    false
+                }
             };
         });
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button(text::RESET).clicked() {
-                *p = Profile::default();
+                app.project.profile = Profile::default();
                 changed = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -412,6 +424,40 @@ pub fn profile_window(app: &mut Studio, ctx: &egui::Context) {
     }
     if changed {
         app.touch();
+    }
+}
+
+fn profile_files(app: &mut Studio, ui: &mut egui::Ui) {
+    ui.label(RichText::new(text::PROFILE_HINT).color(theme::MUTED));
+    ui.horizontal(|ui| {
+        if ui.button(text::PROFILE_STORE).clicked() {
+            app.store_profile();
+        }
+        if ui.button(text::PROFILE_IMPORT).clicked() {
+            app.jobs.import_profile(ui.ctx());
+        }
+        if ui.button(text::PROFILE_EXPORT).clicked() {
+            app.jobs
+                .export_profile(ui.ctx(), app.project.profile.clone());
+        }
+    });
+    heading(ui, text::PROFILE_SAVED);
+    if app.profiles.is_empty() {
+        ui.label(RichText::new(text::PROFILE_NONE).color(theme::MUTED));
+    }
+    let mut load = None;
+    for (path, name) in &app.profiles {
+        ui.horizontal(|ui| {
+            ui.label(name);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(text::PROFILE_LOAD).clicked() {
+                    load = Some((path.clone(), name.clone()));
+                }
+            });
+        });
+    }
+    if let Some((path, name)) = load {
+        app.load_profile(&path, &name);
     }
 }
 

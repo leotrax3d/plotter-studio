@@ -2,7 +2,8 @@
 
 Wandelt Vektorgrafiken in G-Code für einen zum Stiftplotter umgebauten Prusa Core One.
 
-> In Arbeit. Bisher: SVG importieren, platzieren, prüfen, als G-Code speichern.
+> In Arbeit. Bisher: SVG importieren, platzieren, prüfen, als G-Code speichern, dazu
+> Einmessen und Druckerprofile.
 
 ```
 cargo run --release -p plotter-studio

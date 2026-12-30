@@ -156,8 +156,8 @@ impl Project {
                     .filter(|l| !l.is_empty())
                     .collect();
                 (!lines.is_empty()).then(|| PenJob {
-                    pen: pen.clone(),
                     lines,
+                    ..PenJob::new(pen.clone())
                 })
             })
             .collect()
@@ -169,4 +169,19 @@ impl Project {
 pub struct PenJob {
     pub pen: Pen,
     pub lines: Vec<Polyline>,
+    /// Eigene Düsenhöhe je Linie, nur zum Einmessen. Leer heißt „Stift unten“ für alle.
+    pub z: Vec<f64>,
+    /// Wege, die mit angehobenem Stift langsam abgefahren werden
+    pub hover: Vec<Polyline>,
+}
+
+impl PenJob {
+    pub fn new(pen: Pen) -> Self {
+        Self {
+            pen,
+            lines: Vec::new(),
+            z: Vec::new(),
+            hover: Vec::new(),
+        }
+    }
 }

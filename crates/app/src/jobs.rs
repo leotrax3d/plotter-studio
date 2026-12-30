@@ -5,6 +5,7 @@ use plotter_core::doc::PenJob;
 use plotter_core::gcode::{self, Export};
 use plotter_core::geom::Rect;
 use plotter_core::profile::Profile;
+use plotter_core::store::{self, LoadError};
 use plotter_core::svg::{self, SvgError, SvgImport};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -23,6 +24,10 @@ pub enum Done {
         export: Box<Export>,
     },
     Saved(Result<PathBuf, String>),
+    Profile {
+        name: String,
+        result: Result<Box<Profile>, LoadError>,
+    },
     /// Dialog abgebrochen
     Cancelled,
 }
@@ -105,12 +110,41 @@ impl Jobs {
         revision: u64,
         profile: Profile,
         jobs: impl FnOnce() -> Vec<PenJob> + Send + 'static,
-        paper: Rect,
+        paper: Option<Rect>,
         date: String,
     ) {
         self.spawn(ctx, move || Done::Export {
             revision,
-            export: Box::new(gcode::export(&profile, &jobs(), Some(paper), &date)),
+            export: Box::new(gcode::export(&profile, &jobs(), paper, &date)),
+        });
+    }
+
+    pub fn import_profile(&mut self, ctx: &egui::Context) {
+        self.spawn(ctx, || {
+            let dialog = rfd::FileDialog::new().add_filter("Druckerprofil", &["json"]);
+            dialog
+                .pick_file()
+                .map_or(Done::Cancelled, |p| Done::Profile {
+                    name: file_name(&p),
+                    result: store::load_profile(&p).map(Box::new),
+                })
+        });
+    }
+
+    pub fn export_profile(&mut self, ctx: &egui::Context, profile: Profile) {
+        self.spawn(ctx, move || {
+            let name = format!("{}.json", store::file_stem(&profile.name));
+            let dialog = rfd::FileDialog::new()
+                .add_filter("Druckerprofil", &["json"])
+                .set_file_name(name);
+            let Some(mut path) = dialog.save_file() else {
+                return Done::Cancelled;
+            };
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
+            let result = store::save_profile(&path, &profile);
+            Done::Saved(result.map(|()| path).map_err(|e| e.to_string()))
         });
     }
 
