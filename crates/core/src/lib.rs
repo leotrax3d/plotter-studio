@@ -7,6 +7,8 @@ pub mod calib;
 pub mod doc;
 pub mod gcode;
 pub mod geom;
+pub mod method;
 pub mod profile;
+pub mod raster;
 pub mod store;
 pub mod svg;

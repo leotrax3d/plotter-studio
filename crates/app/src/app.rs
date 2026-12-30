@@ -4,19 +4,26 @@ use crate::calibrate::Calibration;
 use crate::canvas::View;
 use crate::jobs::{Done, Jobs};
 use crate::{canvas, panels, text};
-use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
-use plotter_core::doc::{Layer, Project};
+use eframe::egui::{
+    self, ColorImage, Key, KeyboardShortcut, Modifiers, TextureHandle, TextureOptions,
+};
+use plotter_core::doc::{Generated, ImageSource, Layer, Project};
 use plotter_core::gcode::Export;
 use plotter_core::geom::{Rect, bounds, pt};
+use plotter_core::method::Control;
 use plotter_core::profile::Profile;
+use plotter_core::raster::Picture;
 use plotter_core::store;
 use plotter_core::svg::SvgImport;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
     #[default]
     Image,
+    Lines,
     Preview,
     Export,
     Calibrate,
@@ -28,6 +35,23 @@ pub struct Notice {
     pub error: bool,
 }
 
+/// Fertig berechnetes Bild einer Ebene
+struct Ready {
+    source: ImageSource,
+    texture: TextureHandle,
+    threshold: Option<f32>,
+}
+
+struct Running {
+    source: ImageSource,
+    control: Control,
+    since: Instant,
+}
+
+/// So lange darf eine überholte Berechnung noch fertig werden. Das hält die Anzeige beim
+/// Ziehen eines Reglers in Bewegung.
+const GRACE: Duration = Duration::from_millis(250);
+
 pub struct Studio {
     pub project: Project,
     pub stage: Stage,
@@ -35,6 +59,10 @@ pub struct Studio {
     pub(crate) view: View,
     pub tolerance: f64,
     pub show_travel: bool,
+    /// Bild blass unter den Linien zeigen
+    pub show_image: bool,
+    generated: HashMap<u32, Ready>,
+    generating: HashMap<u32, Running>,
     pub profile_open: bool,
     pub(crate) profile_tab: usize,
     pub notice: Option<Notice>,
@@ -60,6 +88,9 @@ impl Default for Studio {
             view: View::default(),
             tolerance: 0.05,
             show_travel: true,
+            show_image: false,
+            generated: HashMap::new(),
+            generating: HashMap::new(),
             profile_open: false,
             profile_tab: 0,
             notice: None,
@@ -198,13 +229,112 @@ impl Studio {
     pub fn current_export(&self) -> Option<&Export> {
         self.export
             .as_ref()
-            .filter(|(r, _)| *r == self.revision)
+            .filter(|(r, _)| *r == self.revision && !self.lines_pending())
             .map(|(_, e)| e.as_ref())
     }
 
     /// Letztes Ergebnis, auch wenn es veraltet ist.
     pub(crate) fn last_export(&self) -> Option<&Export> {
         self.export.as_ref().map(|(_, e)| e.as_ref())
+    }
+
+    fn is_ready(&self, l: &Layer) -> bool {
+        let done = self.generated.get(&l.id);
+        l.image
+            .as_ref()
+            .is_none_or(|i| done.is_some_and(|r| !r.source.differs(i)))
+    }
+
+    fn lines_pending(&self) -> bool {
+        self.project.layers.iter().any(|l| !self.is_ready(l))
+    }
+
+    pub(crate) fn texture(&self, layer: u32) -> Option<&TextureHandle> {
+        self.generated.get(&layer).map(|r| &r.texture)
+    }
+
+    pub(crate) fn used_threshold(&self, layer: u32) -> Option<f32> {
+        self.generated.get(&layer)?.threshold
+    }
+
+    /// Fortschritt der langsamsten laufenden Berechnung
+    pub(crate) fn progress(&self) -> Option<f32> {
+        let all = self.generating.values().map(|r| r.control.progress());
+        all.reduce(f32::min)
+    }
+
+    /// Startet fehlende Berechnungen und bricht überholte ab.
+    fn update_lines(&mut self, ctx: &egui::Context) {
+        let mut baked = false;
+        if !ctx.input(|i| i.pointer.any_down()) {
+            for l in &mut self.project.layers {
+                baked |= l.bake_scale();
+            }
+        }
+        if baked {
+            self.touch();
+        }
+        let ids: Vec<u32> = self.project.layers.iter().map(|l| l.id).collect();
+        self.generated.retain(|id, _| ids.contains(id));
+        for (id, r) in &self.generating {
+            if !ids.contains(id) {
+                r.control.cancel();
+            }
+        }
+        for l in &self.project.layers {
+            let Some(image) = l.image.as_ref().filter(|_| !self.is_ready(l)) else {
+                continue;
+            };
+            if let Some(r) = self.generating.get(&l.id) {
+                if r.source.differs(image) {
+                    match GRACE.checked_sub(r.since.elapsed()) {
+                        Some(left) => ctx.request_repaint_after(left),
+                        None => r.control.cancel(),
+                    }
+                }
+                continue;
+            }
+            let control = Control::default();
+            self.jobs
+                .generate(ctx, l.id, image.clone(), control.clone());
+            let running = Running {
+                source: image.clone(),
+                control,
+                since: Instant::now(),
+            };
+            self.generating.insert(l.id, running);
+        }
+    }
+
+    fn accept_lines(&mut self, ctx: &egui::Context, id: u32, source: ImageSource, g: Generated) {
+        let Some(l) = self.project.layers.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        let size = [g.gray.width, g.gray.height];
+        let pixels = g.gray.data.iter().map(|v| (v * 255.0).round() as u8);
+        let image = ColorImage::from_gray_iter(size, pixels);
+        let texture = ctx.load_texture("bild", image, TextureOptions::LINEAR);
+        l.lines = g.lines;
+        let ready = Ready {
+            source,
+            texture,
+            threshold: g.threshold,
+        };
+        self.generated.insert(id, ready);
+        self.touch();
+    }
+
+    fn add_picture(&mut self, name: &str, picture: Picture) {
+        self.info(text::image_imported(name, picture.width, picture.height));
+        let stem = name.rsplit_once('.').map_or(name, |(s, _)| s).to_string();
+        let id = self.project.next_layer_id();
+        let pen = self.project.pens.first().map_or(1, |p| p.id);
+        let layer = Layer::from_image(id, stem.clone(), pen, picture, self.usable());
+        self.project.layers.push(layer);
+        self.selected = Some(id);
+        self.name = stem;
+        self.set_stage(Stage::Image);
+        self.touch();
     }
 
     pub fn busy(&self) -> bool {
@@ -290,7 +420,7 @@ impl Studio {
             msg += &format!(", {}", text::svg_note(n));
         }
         self.info(msg);
-        self.set_stage(Stage::Image);
+        self.set_stage(Stage::Lines);
         self.touch();
     }
 
@@ -315,13 +445,27 @@ impl Studio {
         self.jobs.save(ctx, format!("{name}.gcode"), content);
     }
 
-    fn poll_jobs(&mut self) {
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
         while let Some(done) = self.jobs.poll() {
             match done {
                 Done::Import { name, result } => match result {
                     Ok(i) => self.add_import(&name, i),
                     Err(e) => self.error(text::svg_error(&name, &e)),
                 },
+                Done::Image { name, result } => match result {
+                    Ok(p) => self.add_picture(&name, p),
+                    Err(e) => self.error(text::image_error(&name, &e)),
+                },
+                Done::Lines {
+                    layer,
+                    source,
+                    result,
+                } => {
+                    self.generating.remove(&layer);
+                    if let Ok(g) = result {
+                        self.accept_lines(ctx, layer, *source, g);
+                    }
+                }
                 Done::ReadFailed { name, error } => self.error(text::read_failed(&name, &error)),
                 Done::Export { revision, export } => {
                     self.export_running = false;
@@ -340,7 +484,7 @@ impl Studio {
 
     /// Immer nur ein Lauf gleichzeitig. Ist sein Ergebnis veraltet, folgt der nächste.
     fn update_export(&mut self, ctx: &egui::Context) {
-        if self.export_running || self.current_export().is_some() {
+        if self.export_running || self.lines_pending() || self.current_export().is_some() {
             return;
         }
         self.export_running = true;
@@ -370,6 +514,15 @@ impl Studio {
         if self.profile_open || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PasteImage(img) => Some(img.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            self.jobs.import_pixels(ctx, text::CLIPBOARD.into(), image);
+        }
         let pasted = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
                 egui::Event::Paste(s) => Some(s.clone()),
@@ -380,8 +533,7 @@ impl Studio {
             if let Some(path) = pasted_path(&s) {
                 self.jobs.import_path(ctx, path, tol);
             } else if s.contains("<svg") {
-                self.jobs
-                    .import_data(ctx, "Zwischenablage.svg".into(), s, tol);
+                self.jobs.import_data(ctx, text::CLIPBOARD.into(), s, tol);
             }
         }
         let hit = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
@@ -398,7 +550,7 @@ impl Studio {
             self.selected = None;
         }
         if (hit(Modifiers::NONE, Key::Delete) || hit(Modifiers::NONE, Key::Backspace))
-            && self.stage == Stage::Image
+            && matches!(self.stage, Stage::Image | Stage::Lines)
             && let Some(id) = self.selected
         {
             self.delete_layer(id);
@@ -407,7 +559,7 @@ impl Studio {
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.poll_jobs();
+        self.poll_jobs(&ctx);
         self.input(&ctx);
         panels::top(self, ui);
         panels::bottom(self, ui);
@@ -415,6 +567,7 @@ impl Studio {
         panels::right(self, ui);
         canvas::show(self, ui);
         panels::profile_window(self, &ctx);
+        self.update_lines(&ctx);
         self.remember_profile(&ctx);
         self.update_export(&ctx);
     }

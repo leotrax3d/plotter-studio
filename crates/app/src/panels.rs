@@ -1,382 +1,483 @@
-//! Leisten und Einstellungen rund um die Zeichenfläche.
+//! Leisten rund um die Zeichenfläche.
 
 use crate::app::{Stage, Studio};
+use crate::widgets::{
+    DEG, FINE, Icon, MM, MM_S, MM_S2, check, icon, pair, row, section, segments, slider, value,
+    wide_button,
+};
 use crate::{calibrate, text, theme};
-use eframe::egui::{self, Align, DragValue, Layout, Panel, RichText, ScrollArea};
+use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
+use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
 use plotter_core::geom::length;
+use plotter_core::method::{Method, contour, hatch};
 use plotter_core::profile::Profile;
-use std::ops::RangeInclusive;
+use plotter_core::raster::{Adjust, Threshold};
 
-pub(crate) fn heading(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(title).strong().size(14.0));
+fn bar(margin: i8) -> Frame {
+    Frame::new()
+        .fill(theme::PANEL)
+        .inner_margin(egui::Margin::symmetric(margin, 0))
 }
 
-fn mm(ui: &mut egui::Ui, v: &mut f64, range: RangeInclusive<f64>) -> bool {
-    number(ui, v, range, " mm", 0.5)
+fn muted(ui: &mut Ui, s: impl Into<String>) {
+    ui.label(RichText::new(s).color(theme::MUTED));
 }
 
-pub(crate) fn number(
-    ui: &mut egui::Ui,
-    v: &mut f64,
-    range: RangeInclusive<f64>,
-    unit: &str,
-    speed: f64,
-) -> bool {
-    let w = DragValue::new(v)
-        .range(range)
-        .speed(speed)
-        .max_decimals(2)
-        .suffix(unit);
-    ui.add_sized([82.0, 24.0], w).changed()
-}
-
-/// Beschriftung links, Eingabe rechts.
-pub(crate) fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(theme::MUTED));
-        // Der Name macht die Eingaben für Bildschirmleser verständlich.
-        ui.name_inputs(label, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), add)
-                .inner
-        })
-    })
-    .inner
-}
-
-pub fn top(app: &mut Studio, ui: &mut egui::Ui) {
-    Panel::top("top").exact_size(46.0).show(ui, |ui| {
+pub fn top(app: &mut Studio, ui: &mut Ui) {
+    let panel = Panel::top("top").exact_size(38.0).frame(bar(8));
+    panel.show(ui, |ui| {
+        let full = ui.max_rect();
         ui.horizontal_centered(|ui| {
-            ui.label(RichText::new(text::APP).strong().size(16.0));
-            ui.add_space(18.0);
-            for (stage, label) in [
-                (Stage::Image, text::STAGE_IMAGE),
-                (Stage::Preview, text::STAGE_PREVIEW),
-                (Stage::Export, text::STAGE_EXPORT),
-            ] {
-                let label = RichText::new(label).size(14.0);
-                if ui.selectable_label(app.stage == stage, label).clicked() {
-                    app.set_stage(stage);
-                }
+            if ui.button(text::IMPORT).on_hover_text("Strg+O").clicked() {
+                app.jobs.open_dialog(ui.ctx(), app.tolerance);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(text::PROFILE).clicked() {
                     app.profile_open = true;
                 }
                 let on = app.stage == Stage::Calibrate;
-                if ui.selectable_label(on, text::CALIBRATE).clicked() {
+                let b = egui::Button::new(text::CALIBRATE).selected(on);
+                if ui.add(b).clicked() {
                     app.set_stage(if on { Stage::Image } else { Stage::Calibrate });
                 }
-                if ui.button(text::FIT).on_hover_text("F").clicked() {
-                    app.view.fit();
-                }
             });
+        });
+        // Arbeitsschritte mittig, unabhängig von der Breite der Knöpfe daneben
+        let mut stage = app.stage;
+        let size = egui::vec2(text::STAGES.len() as f32 * 92.0, 24.0);
+        let rect = egui::Rect::from_center_size(full.center(), size);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            if segments(ui, &mut stage, &text::STAGES) {
+                app.set_stage(stage);
+            }
         });
     });
 }
 
-pub fn bottom(app: &mut Studio, ui: &mut egui::Ui) {
-    Panel::bottom("bottom").exact_size(34.0).show(ui, |ui| {
+pub fn bottom(app: &mut Studio, ui: &mut Ui) {
+    let panel = Panel::bottom("bottom").exact_size(24.0).frame(bar(10));
+    panel.show(ui, |ui| {
         ui.horizontal_centered(|ui| {
-            if let Some(n) = &app.notice {
-                let color = if n.error { theme::ERROR } else { theme::MUTED };
-                ui.label(RichText::new(&n.text).color(color));
-            } else {
-                let a = app.project.profile.drawing_area();
-                let t = text::drawing_area(a.width(), a.height());
-                ui.label(RichText::new(t).color(theme::MUTED));
-            }
+            let (pos, zoom) = app.view.status();
+            let pos = pos.map_or_else(String::new, |p| text::cursor(p.x, p.y));
+            ui.add_sized(
+                [130.0, 18.0],
+                egui::Label::new(RichText::new(pos).color(theme::MUTED)),
+            );
+            muted(ui, text::zoom(zoom));
+            ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let empty = app.project.layers.is_empty() && app.stage != Stage::Calibrate;
                 match app.current_export() {
-                    None => {
-                        ui.label(text::STALE);
-                    }
-                    Some(_) if app.project.layers.is_empty() && app.stage != Stage::Calibrate => {}
+                    _ if empty => {}
+                    None => progress(app, ui),
                     Some(e) if e.report.blocked() => {
                         let t = text::blocked(e.report.errors().count());
                         ui.label(RichText::new(t).color(theme::ERROR));
                     }
                     Some(e) => {
-                        let t = format_duration(e.trace.total_time());
-                        ui.label(format!("{} {t}", text::STAT_TIME));
+                        ui.label(format_duration(e.trace.total_time()));
                     }
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(n) = &app.notice {
+                        let color = if n.error { theme::ERROR } else { theme::MUTED };
+                        let t = RichText::new(&n.text).color(color);
+                        ui.add(egui::Label::new(t).truncate())
+                            .on_hover_text(&n.text);
+                    }
+                });
             });
         });
     });
 }
 
-pub fn left(app: &mut Studio, ui: &mut egui::Ui) {
-    Panel::left("left")
-        .default_size(230.0)
-        .size_range(190.0..=340.0)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            let import = egui::Button::new(text::IMPORT);
-            let import = ui.add_sized([ui.available_width(), 32.0], import);
-            if import.on_hover_text(text::IMPORT_HINT).clicked() {
-                app.jobs.open_dialog(ui.ctx(), app.tolerance);
-            }
-            heading(ui, text::LAYERS);
-            let mut delete = None;
-            let mut changed = false;
-            let mut open_image = false;
-            ScrollArea::vertical().show(ui, |ui| {
-                // Oben liegt, was zuletzt gezeichnet wird.
-                for l in app.project.layers.iter_mut().rev() {
-                    ui.horizontal(|ui| {
-                        let eye = ui.name_inputs(text::SHOW, |ui| ui.checkbox(&mut l.visible, ""));
-                        changed |= eye.on_hover_text(text::SHOW).changed();
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let x = ui.small_button("×").on_hover_text(text::DELETE);
-                            if x.clicked() {
-                                delete = Some(l.id);
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let on = app.selected == Some(l.id);
-                                let b = egui::Button::selectable(on, l.name.as_str()).truncate();
-                                if ui.add(b).clicked() {
-                                    app.selected = Some(l.id);
-                                    open_image = true;
-                                }
-                            });
-                        });
-                    });
-                }
-            });
-            if open_image {
-                app.set_stage(Stage::Image);
-            }
-            if changed {
-                app.touch();
-            }
-            if let Some(id) = delete {
-                app.delete_layer(id);
-            }
-        });
+fn progress(app: &Studio, ui: &mut Ui) {
+    let bar = egui::ProgressBar::new(app.progress().unwrap_or(1.0)).desired_height(6.0);
+    ui.name_inputs(text::BUSY, |ui| ui.add_sized([120.0, 8.0], bar));
+    // Der Fortschritt läuft in einem anderen Thread.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(60));
 }
 
-pub fn right(app: &mut Studio, ui: &mut egui::Ui) {
-    Panel::right("right")
-        .default_size(300.0)
-        .size_range(270.0..=420.0)
-        .show(ui, |ui| {
-            ScrollArea::vertical().show(ui, |ui| match app.stage {
+pub fn left(app: &mut Studio, ui: &mut Ui) {
+    let panel = Panel::left("left")
+        .default_size(210.0)
+        .size_range(160.0..=340.0)
+        .frame(bar(0));
+    panel.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        section(ui, text::LAYERS, |ui| layers(app, ui));
+    });
+}
+
+fn layers(app: &mut Studio, ui: &mut Ui) {
+    ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+    let mut delete = None;
+    let mut select = None;
+    let mut changed = false;
+    ScrollArea::vertical().show(ui, |ui| {
+        // Oben liegt, was zuletzt gezeichnet wird.
+        for l in app.project.layers.iter_mut().rev() {
+            ui.horizontal(|ui| {
+                if icon(ui, Icon::Eye(l.visible), text::SHOW).clicked() {
+                    l.visible = !l.visible;
+                    changed = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon(ui, Icon::Trash, text::DELETE).clicked() {
+                        delete = Some(l.id);
+                    }
+                    let on = app.selected == Some(l.id);
+                    let color = if l.visible { theme::TEXT } else { theme::MUTED };
+                    let name =
+                        RichText::new(&l.name).color(if on { Color32::WHITE } else { color });
+                    let size = egui::vec2(ui.available_width(), 21.0);
+                    ui.allocate_ui_with_layout(
+                        size,
+                        Layout::top_down_justified(Align::LEFT),
+                        |ui| {
+                            let b = egui::Button::selectable(on, name).truncate();
+                            if ui.add(b).clicked() {
+                                select = Some(l.id);
+                            }
+                        },
+                    );
+                });
+            });
+        }
+    });
+    if select.is_some() {
+        app.selected = select;
+        if !matches!(app.stage, Stage::Image | Stage::Lines) {
+            app.set_stage(Stage::Image);
+        }
+    }
+    if changed {
+        app.touch();
+    }
+    if let Some(id) = delete {
+        app.delete_layer(id);
+    }
+}
+
+pub fn right(app: &mut Studio, ui: &mut Ui) {
+    let panel = Panel::right("right")
+        .default_size(290.0)
+        .size_range(260.0..=420.0)
+        .frame(bar(0));
+    panel.show(ui, |ui| {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            match app.stage {
                 Stage::Image => {
-                    selection(app, ui);
-                    ui.separator();
+                    transform(app, ui);
+                    adjust(app, ui);
                     paper(app, ui);
-                    ui.separator();
+                }
+                Stage::Lines => {
+                    method(app, ui);
                     pen(app, ui);
                 }
-                Stage::Preview => stats(app, ui),
+                Stage::Preview => preview(app, ui),
                 Stage::Export => report(app, ui),
                 Stage::Calibrate => calibrate::show(app, ui),
-            });
+            }
         });
+    });
 }
 
-fn selection(app: &mut Studio, ui: &mut egui::Ui) {
-    heading(ui, text::SELECTION);
+fn transform(app: &mut Studio, ui: &mut Ui) {
     let target = app.usable();
-    let Some(l) = app.selected_layer() else {
-        ui.label(RichText::new(text::NO_SELECTION).color(theme::MUTED));
-        return;
-    };
-    ui.label(&l.name);
     let mut changed = false;
-    // Eingaben stehen in umgekehrter Reihenfolge, weil die Zeile von rechts gefüllt wird.
-    changed |= row(ui, text::POSITION, |ui| {
-        let y = mm(ui, &mut l.placement.center.y, -1000.0..=1000.0);
-        mm(ui, &mut l.placement.center.x, -1000.0..=1000.0) || y
-    });
-    let size = l.size();
-    let mut new = size;
-    row(ui, text::SIZE, |ui| {
-        let h = mm(ui, &mut new.y, 0.1..=2000.0);
-        mm(ui, &mut new.x, 0.1..=2000.0) || h
-    });
-    // Seitenverhältnis bleibt erhalten
-    let k = if new.x != size.x && size.x > 0.0 {
-        new.x / size.x
-    } else if new.y != size.y && size.y > 0.0 {
-        new.y / size.y
-    } else {
-        1.0
-    };
-    if (k - 1.0).abs() > 1e-9 {
-        l.placement.scale = l.placement.scale * k;
-        changed = true;
-    }
-    changed |= row(ui, text::ROTATION, |ui| {
-        number(ui, &mut l.placement.rotation, -360.0..=360.0, "°", 1.0)
-    });
-    if ui.button(text::FIT_PAPER).clicked()
-        && let Some(b) = l.placed_bounds()
-    {
-        let k = (target.width() / b.width().max(1e-6)).min(target.height() / b.height().max(1e-6));
-        l.placement.scale = l.placement.scale * k;
-        if let Some(b) = l.placed_bounds() {
-            l.placement.center = l.placement.center + (target.center() - b.center());
-        }
-        changed = true;
-    }
-    if changed {
-        app.touch();
-    }
-}
-
-fn paper(app: &mut Studio, ui: &mut egui::Ui) {
-    heading(ui, text::PAPER);
-    let mut changed = false;
-    let p = &mut app.project.paper;
-    ui.horizontal(|ui| {
-        for (name, long, short) in [
-            ("A4", 297.0, 210.0),
-            ("A5", 210.0, 148.0),
-            ("A6", 148.0, 105.0),
-        ] {
-            let on = p.width.max(p.height) == long && p.width.min(p.height) == short;
-            if ui.selectable_label(on, name).clicked() {
-                let landscape = p.width >= p.height;
-                (p.width, p.height) = if landscape {
-                    (long, short)
-                } else {
-                    (short, long)
-                };
+    if let Some(l) = app.selected_layer() {
+        section(ui, text::TRANSFORM, |ui| {
+            let c = &mut l.placement.center;
+            let r = -1000.0..=1000.0;
+            changed |= pair(ui, text::POSITION, ["X", "Y"], [&mut c.x, &mut c.y], r, &MM);
+            changed |= resize(l, ui);
+            let a = &mut l.placement.rotation;
+            changed |= value(ui, text::ROTATION, a, -360.0..=360.0, &DEG);
+            if wide_button(ui, text::FIT_PAPER, false, true).clicked() {
+                l.fit_into(target);
                 changed = true;
             }
-        }
-        let mut landscape = p.width >= p.height;
-        if ui.checkbox(&mut landscape, text::LANDSCAPE).changed() {
-            std::mem::swap(&mut p.width, &mut p.height);
-            changed = true;
-        }
-    });
-    changed |= row(ui, text::SIZE, |ui| {
-        let h = mm(ui, &mut p.height, 10.0..=1000.0);
-        mm(ui, &mut p.width, 10.0..=1000.0) || h
-    });
-    changed |= row(ui, text::PAPER_ORIGIN, |ui| {
-        let y = mm(ui, &mut p.origin.y, -500.0..=500.0);
-        mm(ui, &mut p.origin.x, -500.0..=500.0) || y
-    });
-    let (r, profile) = (p.rect(), &app.project.profile);
-    let a = profile.drawing_area();
-    if !profile.bed().contains_rect(&r, 0.001) {
-        let t = text::paper_bigger_than_bed(profile.bed_w, profile.bed_h);
-        ui.label(RichText::new(t).color(theme::ERROR));
-    }
-    if !a.contains_rect(&r, 0.001) {
-        let t = text::paper_too_big(a.width(), a.height());
-        ui.label(RichText::new(t).color(theme::WARN));
+        });
     }
     if changed {
         app.touch();
     }
 }
 
-fn pen(app: &mut Studio, ui: &mut egui::Ui) {
-    heading(ui, text::PEN);
+/// Breite und Höhe, das Seitenverhältnis bleibt.
+fn resize(l: &mut Layer, ui: &mut Ui) -> bool {
+    let size = l.size();
+    let mut new = size;
+    let v = [&mut new.x, &mut new.y];
+    if !pair(ui, text::SIZE, ["B", "H"], v, 0.1..=2000.0, &MM) {
+        return false;
+    }
+    let k = if new.x != size.x {
+        new.x / size.x
+    } else {
+        new.y / size.y
+    };
+    if !(k.is_finite() && k > 0.0) {
+        return false;
+    }
+    l.placement.scale = l.placement.scale * k;
+    true
+}
+
+fn adjust(app: &mut Studio, ui: &mut Ui) {
+    let threshold = app.selected.and_then(|id| app.used_threshold(id));
+    let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) else {
+        return;
+    };
+    let a = &mut image.adjust;
+    let before = *a;
+    section(ui, text::GEOMETRY, |ui| {
+        for (label, v) in text::CROP.iter().zip(&mut a.crop) {
+            let mut p = *v * 100.0;
+            if slider(ui, label, &mut p, 0.0..=90.0, 0, " %") {
+                *v = p / 100.0;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let w = (ui.available_width() - 12.0) / 4.0;
+            let mut button = |label: &str, on: bool| {
+                let b = egui::Button::new(label).selected(on);
+                ui.add_sized([w, 23.0], b).clicked()
+            };
+            if button(text::TURN_LEFT, false) {
+                a.turns = (a.turns + 3) % 4;
+            }
+            if button(text::TURN_RIGHT, false) {
+                a.turns = (a.turns + 1) % 4;
+            }
+            a.flip_h ^= button(text::FLIP_H, a.flip_h);
+            a.flip_v ^= button(text::FLIP_V, a.flip_v);
+        });
+    });
+    section(ui, text::TONES, |ui| {
+        slider(ui, text::BRIGHTNESS, &mut a.brightness, -1.0..=1.0, 2, "");
+        slider(ui, text::CONTRAST, &mut a.contrast, -1.0..=1.0, 2, "");
+        slider(ui, text::GAMMA, &mut a.gamma, 0.2..=4.0, 2, "");
+        slider(ui, text::BLACK, &mut a.black, 0.0..=0.99, 2, "");
+        slider(ui, text::WHITE, &mut a.white, 0.01..=1.0, 2, "");
+        slider(ui, text::BACKGROUND, &mut a.background, 0.5..=1.0, 2, "");
+        check(ui, &mut a.invert, text::INVERT);
+    });
+    section(ui, text::DETAIL, |ui| {
+        slider(ui, text::BLUR, &mut a.blur, 0.0..=30.0, 1, " px");
+        slider(ui, text::SHARPEN, &mut a.sharpen, 0.0..=3.0, 2, "");
+    });
+    section(ui, text::THRESHOLD, |ui| {
+        let mut mode = match a.threshold {
+            Threshold::Off => 0,
+            Threshold::Otsu => 1,
+            Threshold::Fixed(_) => 2,
+        };
+        if segments(ui, &mut mode, &text::THRESHOLD_MODES) {
+            a.threshold = match mode {
+                0 => Threshold::Off,
+                1 => Threshold::Otsu,
+                _ => Threshold::Fixed(threshold.unwrap_or(0.5)),
+            };
+        }
+        match &mut a.threshold {
+            Threshold::Off => {}
+            Threshold::Otsu => {
+                row(ui, text::THRESHOLD_VALUE, |ui| {
+                    ui.label(threshold.map_or_else(String::new, |t| format!("{t:.2}")));
+                });
+            }
+            Threshold::Fixed(t) => {
+                slider(ui, text::THRESHOLD_VALUE, t, 0.0..=1.0, 2, "");
+            }
+        }
+    });
+    egui::Frame::new().inner_margin(10).show(ui, |ui| {
+        let edited = *a != Adjust::default();
+        if wide_button(ui, text::RESET_IMAGE, false, edited).clicked() {
+            *a = Adjust::default();
+        }
+    });
+    if *a != before {
+        app.touch();
+    }
+}
+
+fn paper(app: &mut Studio, ui: &mut Ui) {
+    let profile = app.project.profile.clone();
+    let p = &mut app.project.paper;
+    let before = *p;
+    section(ui, text::PAPER, |ui| {
+        let (long, short) = (p.width.max(p.height), p.width.min(p.height));
+        let formats = [(297.0, 210.0), (210.0, 148.0), (148.0, 105.0)];
+        let mut format = formats
+            .iter()
+            .position(|f| *f == (long, short))
+            .unwrap_or(3);
+        if segments(ui, &mut format, &text::FORMATS)
+            && let Some(&(l, s)) = formats.get(format)
+        {
+            (p.width, p.height) = if p.width >= p.height { (l, s) } else { (s, l) };
+        }
+        let mut wide = p.width >= p.height;
+        if segments(ui, &mut wide, &text::ORIENTATION) {
+            std::mem::swap(&mut p.width, &mut p.height);
+        }
+        let v = [&mut p.width, &mut p.height];
+        pair(ui, text::SIZE, ["B", "H"], v, 10.0..=1000.0, &MM);
+        let v = [&mut p.origin.x, &mut p.origin.y];
+        pair(ui, text::POSITION, ["X", "Y"], v, -500.0..=500.0, &MM);
+        let (r, a) = (p.rect(), profile.drawing_area());
+        if !profile.bed().contains_rect(&r, 0.001) {
+            let t = text::bigger_than_bed(profile.bed_w, profile.bed_h, a.width(), a.height());
+            ui.label(RichText::new(t).color(theme::ERROR));
+        } else if !a.contains_rect(&r, 0.001) {
+            let t = text::bigger_than_area(a.width(), a.height());
+            ui.label(RichText::new(t).color(theme::WARN));
+        }
+    });
+    if app.project.paper != before {
+        app.touch();
+    }
+}
+
+fn method(app: &mut Studio, ui: &mut Ui) {
+    let count = app.selected_layer().map(|l| l.lines.len());
+    let Some(count) = count else {
+        return;
+    };
+    let mut changed = false;
+    let mut underlay = app.show_image;
+    if let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) {
+        let before = image.method;
+        section(ui, text::METHOD, |ui| {
+            let mut kind = match image.method {
+                Method::Contour(_) => 0,
+                Method::Hatch(_) => 1,
+            };
+            if segments(ui, &mut kind, &text::METHODS) {
+                image.method = match kind {
+                    0 => Method::Contour(contour::Params::default()),
+                    _ => Method::Hatch(hatch::Params::default()),
+                };
+            }
+            match &mut image.method {
+                Method::Contour(p) => {
+                    slider(ui, text::LEVELS, &mut p.levels, 1..=16, 0, "");
+                    value(ui, text::SIMPLIFY, &mut p.simplify, 0.01..=2.0, &FINE);
+                    value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
+                }
+                Method::Hatch(p) => {
+                    slider(ui, text::SPACING, &mut p.spacing, 0.3..=8.0, 2, " mm");
+                    slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
+                    slider(ui, text::LAYERS_TONE, &mut p.levels, 1..=8, 0, "");
+                    value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
+                    check(ui, &mut p.cross, text::CROSS);
+                }
+            }
+            check(ui, &mut underlay, text::SHOW_IMAGE);
+        });
+        changed = image.method != before;
+    }
+    app.show_image = underlay;
+    if changed {
+        app.touch();
+    }
+    section(ui, text::RESULT, |ui| {
+        row(ui, text::LINES, |ui| ui.label(count.to_string()));
+    });
+}
+
+fn pen(app: &mut Studio, ui: &mut Ui) {
     let mut changed = false;
     if let Some(p) = app.project.pens.first_mut() {
-        changed |= row(ui, text::NAME, |ui| {
-            let e = egui::TextEdit::singleline(&mut p.name).desired_width(150.0);
-            ui.add(e).changed()
-        });
-        changed |= row(ui, text::COLOR, |ui| {
-            ui.color_edit_button_srgb(&mut p.color).changed()
-        });
-        changed |= row(ui, text::WIDTH, |ui| {
-            number(ui, &mut p.width, 0.05..=20.0, " mm", 0.02)
-        });
-        changed |= row(ui, text::SPEED, |ui| {
-            number(ui, &mut p.speed, 1.0..=350.0, " mm/s", 1.0)
+        section(ui, text::PEN, |ui| {
+            changed |= row(ui, text::NAME, |ui| {
+                let w = ui.available_width();
+                ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(w))
+                    .changed()
+            });
+            changed |= row(ui, text::COLOR, |ui| {
+                ui.color_edit_button_srgb(&mut p.color).changed()
+            });
+            changed |= value(ui, text::WIDTH, &mut p.width, 0.05..=20.0, &FINE);
+            changed |= value(ui, text::SPEED, &mut p.speed, 1.0..=350.0, &MM_S);
         });
     }
-    ui.separator();
-    row(ui, text::TOLERANCE, |ui| {
-        number(ui, &mut app.tolerance, 0.005..=2.0, " mm", 0.005)
-    });
-    ui.label(
-        RichText::new(text::TOLERANCE_HINT)
-            .small()
-            .color(theme::MUTED),
-    );
     if changed {
         app.touch();
     }
 }
 
-fn stats(app: &mut Studio, ui: &mut egui::Ui) {
-    heading(ui, text::STAGE_PREVIEW);
-    ui.label(RichText::new(text::PREVIEW_HINT).color(theme::MUTED));
-    ui.checkbox(&mut app.show_travel, text::SHOW_TRAVEL);
-    ui.separator();
-    let Some(e) = app.current_export() else {
-        ui.label(text::STALE);
-        return;
-    };
-    let draw: f64 = e.trace.strokes.iter().map(|s| length(&s.points)).sum();
-    let travel: f64 = e.trace.travels.iter().map(|(a, b)| a.dist(*b)).sum();
-    for (label, value) in [
-        (text::STAT_DRAW, format!("{:.2} m", draw / 1000.0)),
-        (text::STAT_TRAVEL, format!("{:.2} m", travel / 1000.0)),
-        (text::STAT_LIFTS, e.trace.strokes.len().to_string()),
-        (text::STAT_TIME, format_duration(e.trace.total_time())),
-    ] {
-        row(ui, label, |ui| {
-            ui.label(value);
-            false
-        });
-    }
+fn preview(app: &mut Studio, ui: &mut Ui) {
+    section(ui, text::DISPLAY, |ui| {
+        check(ui, &mut app.show_travel, text::SHOW_TRAVEL);
+    });
+    section(ui, text::STATS, |ui| {
+        let Some(e) = app.current_export() else {
+            progress(app, ui);
+            return;
+        };
+        let draw: f64 = e.trace.strokes.iter().map(|s| length(&s.points)).sum();
+        let travel: f64 = e.trace.travels.iter().map(|(a, b)| a.dist(*b)).sum();
+        for (label, value) in [
+            (text::STAT_DRAW, text::metres(draw)),
+            (text::STAT_TRAVEL, text::metres(travel)),
+            (text::STAT_LIFTS, e.trace.strokes.len().to_string()),
+            (text::STAT_TIME, format_duration(e.trace.total_time())),
+        ] {
+            row(ui, label, |ui| ui.label(value));
+        }
+    });
 }
 
-pub(crate) fn report(app: &mut Studio, ui: &mut egui::Ui) {
-    heading(ui, text::REPORT);
-    let Some(e) = app.current_export() else {
-        ui.label(text::STALE);
-        return;
-    };
-    let ok = !e.report.blocked();
-    if ok {
-        ui.label(RichText::new(text::ALL_GOOD).color(theme::OK));
-    } else {
-        ui.label(RichText::new(text::BLOCKED).color(theme::ERROR).strong());
-    }
-    let lines: Vec<&str> = e.gcode.lines().collect();
-    let errors = e.report.errors().map(|i| (i, theme::ERROR));
-    let warnings = e.report.warnings().map(|i| (i, theme::WARN));
-    for (issue, color) in errors.chain(warnings) {
+pub(crate) fn report(app: &mut Studio, ui: &mut Ui) {
+    let mut save = false;
+    section(ui, text::REPORT, |ui| {
+        let Some(e) = app.current_export() else {
+            progress(app, ui);
+            return;
+        };
+        let ok = !e.report.blocked();
+        if ok {
+            ui.label(RichText::new(text::ALL_GOOD).color(theme::OK));
+        }
+        let lines: Vec<&str> = e.gcode.lines().collect();
+        let errors = e.report.errors().map(|i| (i, theme::ERROR));
+        let warnings = e.report.warnings().map(|i| (i, theme::WARN));
+        for (issue, color) in errors.chain(warnings) {
+            ui.label(RichText::new(text::issue(&issue.kind)).color(color));
+            let mut detail = Vec::new();
+            if let Some(n) = issue.line {
+                detail.push(text::line(n));
+                detail.extend(lines.get(n - 1).map(|l| (*l).to_string()));
+            }
+            if issue.more > 0 {
+                detail.push(text::more(issue.more));
+            }
+            if !detail.is_empty() {
+                let t = RichText::new(detail.join("  ·  ")).small();
+                ui.label(t.color(theme::MUTED));
+            }
+        }
         ui.add_space(4.0);
-        ui.label(RichText::new(text::issue(&issue.kind)).color(color));
-        let mut detail = Vec::new();
-        if let Some(n) = issue.line {
-            detail.push(text::line(n));
-            detail.extend(lines.get(n - 1).map(|l| (*l).to_string()));
+        save = wide_button(ui, text::SAVE_GCODE, true, ok)
+            .on_hover_text("Strg+E")
+            .clicked();
+    });
+    section(ui, text::BEFORE_START, |ui| {
+        for t in text::BEFORE_START_LIST {
+            ui.label(t);
         }
-        if issue.more > 0 {
-            detail.push(text::more(issue.more));
-        }
-        if !detail.is_empty() {
-            ui.label(
-                RichText::new(detail.join("  ·  "))
-                    .small()
-                    .color(theme::MUTED),
-            );
-        }
-    }
-    ui.add_space(8.0);
-    let save = egui::Button::new(RichText::new(text::SAVE_GCODE).strong())
-        .min_size(egui::vec2(ui.available_width(), 34.0));
-    let clicked = ui.add_enabled(ok, save).on_hover_text("Strg+E").clicked();
-    ui.separator();
-    heading(ui, text::BEFORE_START);
-    for (i, t) in text::BEFORE_START_LIST.iter().enumerate() {
-        ui.label(format!("{}. {t}", i + 1));
-    }
-    if clicked {
+    });
+    if save {
         let ctx = ui.ctx().clone();
         app.save_gcode(&ctx);
     }
@@ -388,17 +489,19 @@ pub fn profile_window(app: &mut Studio, ctx: &egui::Context) {
     }
     let mut changed = false;
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::unique("profile")).show(ctx, |ui| {
-        ui.set_width(520.0);
-        ui.label(RichText::new(text::PROFILE_TITLE).strong().size(17.0));
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut app.profile_tab, 0, text::TAB_MACHINE);
-            ui.selectable_value(&mut app.profile_tab, 1, text::TAB_TEMPLATES);
-            ui.selectable_value(&mut app.profile_tab, 2, text::TAB_FILES);
+    let frame = Frame::window(&ctx.global_style()).inner_margin(0);
+    let modal = egui::Modal::new(egui::Id::unique("profile")).frame(frame);
+    let modal = modal.show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        Frame::new().inner_margin(10).show(ui, |ui| {
+            segments(ui, &mut app.profile_tab, &text::PROFILE_TABS);
         });
-        ui.separator();
-        let height = (ui.ctx().content_rect().height() - 220.0).max(200.0);
-        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        let height = (ui.ctx().content_rect().height() - 180.0).clamp(200.0, 520.0);
+        let scroll = ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height);
+        scroll.show(ui, |ui| {
             changed = match app.profile_tab {
                 0 => machine(&mut app.project.profile, ui),
                 1 => templates(&mut app.project.profile, ui),
@@ -408,14 +511,15 @@ pub fn profile_window(app: &mut Studio, ctx: &egui::Context) {
                 }
             };
         });
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button(text::RESET).clicked() {
-                app.project.profile = Profile::default();
-                changed = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                close = ui.button(text::CLOSE).clicked();
+        Frame::new().inner_margin(10).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(text::RESET).clicked() {
+                    app.project.profile = Profile::default();
+                    changed = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui.button(text::CLOSE).clicked();
+                });
             });
         });
     });
@@ -427,109 +531,103 @@ pub fn profile_window(app: &mut Studio, ctx: &egui::Context) {
     }
 }
 
-fn profile_files(app: &mut Studio, ui: &mut egui::Ui) {
-    ui.label(RichText::new(text::PROFILE_HINT).color(theme::MUTED));
-    ui.horizontal(|ui| {
-        if ui.button(text::PROFILE_STORE).clicked() {
-            app.store_profile();
-        }
-        if ui.button(text::PROFILE_IMPORT).clicked() {
-            app.jobs.import_profile(ui.ctx());
-        }
-        if ui.button(text::PROFILE_EXPORT).clicked() {
-            app.jobs
-                .export_profile(ui.ctx(), app.project.profile.clone());
+fn profile_files(app: &mut Studio, ui: &mut Ui) {
+    section(ui, text::PROFILE_CURRENT, |ui| {
+        ui.label(&app.project.profile.name);
+        ui.horizontal(|ui| {
+            if ui.button(text::PROFILE_STORE).clicked() {
+                app.store_profile();
+            }
+            if ui.button(text::PROFILE_IMPORT).clicked() {
+                app.jobs.import_profile(ui.ctx());
+            }
+            if ui.button(text::PROFILE_EXPORT).clicked() {
+                app.jobs
+                    .export_profile(ui.ctx(), app.project.profile.clone());
+            }
+        });
+    });
+    let mut load = None;
+    section(ui, text::PROFILE_SAVED, |ui| {
+        for (path, name) in &app.profiles {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(text::PROFILE_LOAD).clicked() {
+                        load = Some((path.clone(), name.clone()));
+                    }
+                });
+            });
         }
     });
-    heading(ui, text::PROFILE_SAVED);
-    if app.profiles.is_empty() {
-        ui.label(RichText::new(text::PROFILE_NONE).color(theme::MUTED));
-    }
-    let mut load = None;
-    for (path, name) in &app.profiles {
-        ui.horizontal(|ui| {
-            ui.label(name);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(text::PROFILE_LOAD).clicked() {
-                    load = Some((path.clone(), name.clone()));
-                }
-            });
-        });
-    }
     if let Some((path, name)) = load {
         app.load_profile(&path, &name);
     }
 }
 
-fn machine(p: &mut Profile, ui: &mut egui::Ui) -> bool {
-    let mut c = false;
-    c |= row(ui, text::NAME, |ui| {
-        ui.text_edit_singleline(&mut p.name).changed()
+fn machine(p: &mut Profile, ui: &mut Ui) -> bool {
+    let before = p.clone();
+    section(ui, text::MACHINE, |ui| {
+        row(ui, text::NAME, |ui| {
+            let w = ui.available_width();
+            ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(w));
+        });
+        let v = [&mut p.bed_w, &mut p.bed_h];
+        pair(ui, text::BED, ["X", "Y"], v, 10.0..=1000.0, &MM);
+        value(ui, text::Z_MAX, &mut p.z_max, 10.0..=1000.0, &MM);
+        let v = [&mut p.offset.x, &mut p.offset.y];
+        pair(ui, text::OFFSET, ["X", "Y"], v, -150.0..=150.0, &FINE);
+        value(ui, text::MIN_Y, &mut p.min_nozzle_y, 0.0..=500.0, &MM);
+        let a = p.drawing_area();
+        row(ui, text::AREA, |ui| {
+            ui.label(text::dimensions(a.width(), a.height()))
+        });
     });
-    c |= row(ui, text::BED, |ui| {
-        let h = mm(ui, &mut p.bed_h, 10.0..=1000.0);
-        mm(ui, &mut p.bed_w, 10.0..=1000.0) || h
+    section(ui, text::HEIGHTS, |ui| {
+        value(ui, text::CONTACT, &mut p.contact_z, 0.0..=50.0, &FINE);
+        value(ui, text::PRESS, &mut p.press, 0.0..=10.0, &FINE);
+        value(ui, text::LIFT, &mut p.lift, 0.0..=50.0, &FINE);
+        value(ui, text::SPRING, &mut p.spring_travel, 0.0..=20.0, &FINE);
+        row(ui, text::RESULT, |ui| {
+            ui.label(text::heights(p.z_down(), p.z_up()))
+        });
     });
-    c |= row(ui, text::Z_MAX, |ui| mm(ui, &mut p.z_max, 10.0..=1000.0));
-    c |= row(ui, text::OFFSET, |ui| {
-        let y = mm(ui, &mut p.offset.y, -150.0..=150.0);
-        mm(ui, &mut p.offset.x, -150.0..=150.0) || y
+    section(ui, text::CHANGE, |ui| {
+        let v = [&mut p.change_pos.x, &mut p.change_pos.y];
+        pair(ui, text::NOZZLE, ["X", "Y"], v, 0.0..=1000.0, &MM);
+        value(ui, text::BED_Z, &mut p.change_z, 0.0..=1000.0, &MM);
     });
-    c |= row(ui, text::MIN_Y, |ui| {
-        mm(ui, &mut p.min_nozzle_y, 0.0..=500.0)
+    section(ui, text::SPEEDS, |ui| {
+        value(
+            ui,
+            text::TRAVEL_SPEED,
+            &mut p.travel_speed,
+            1.0..=350.0,
+            &MM_S,
+        );
+        value(ui, text::Z_SPEED, &mut p.z_speed, 1.0..=30.0, &MM_S);
+        value(ui, text::ACCEL, &mut p.accel, 50.0..=20000.0, &MM_S2);
     });
-    let a = p.drawing_area();
-    let t = text::drawing_area(a.width(), a.height());
-    ui.label(RichText::new(t).color(theme::ACCENT));
-    ui.separator();
-    c |= row(ui, text::CONTACT, |ui| {
-        number(ui, &mut p.contact_z, 0.0..=50.0, " mm", 0.05)
-    });
-    c |= row(ui, text::PRESS, |ui| {
-        number(ui, &mut p.press, 0.0..=10.0, " mm", 0.05)
-    });
-    c |= row(ui, text::LIFT, |ui| {
-        number(ui, &mut p.lift, 0.0..=50.0, " mm", 0.05)
-    });
-    c |= row(ui, text::SPRING, |ui| {
-        number(ui, &mut p.spring_travel, 0.0..=20.0, " mm", 0.1)
-    });
-    ui.label(RichText::new(text::heights(p.z_down(), p.z_up())).color(theme::ACCENT));
-    ui.separator();
-    c |= row(ui, text::CHANGE_POS, |ui| {
-        let y = mm(ui, &mut p.change_pos.y, 0.0..=1000.0);
-        mm(ui, &mut p.change_pos.x, 0.0..=1000.0) || y
-    });
-    c |= row(ui, text::CHANGE_Z, |ui| {
-        mm(ui, &mut p.change_z, 0.0..=1000.0)
-    });
-    ui.separator();
-    c |= row(ui, text::TRAVEL_SPEED, |ui| {
-        number(ui, &mut p.travel_speed, 1.0..=350.0, " mm/s", 1.0)
-    });
-    c |= row(ui, text::Z_SPEED, |ui| {
-        number(ui, &mut p.z_speed, 1.0..=30.0, " mm/s", 0.5)
-    });
-    c |= row(ui, text::ACCEL, |ui| {
-        number(ui, &mut p.accel, 50.0..=20000.0, " mm/s²", 50.0)
-    });
-    c
+    *p != before
 }
 
-fn templates(p: &mut Profile, ui: &mut egui::Ui) -> bool {
+fn templates(p: &mut Profile, ui: &mut Ui) -> bool {
     let mut c = false;
-    ui.label(RichText::new(text::PLACEHOLDERS).color(theme::MUTED));
     for (label, code) in [
         (text::START_CODE, &mut p.start_code),
         (text::CHANGE_CODE, &mut p.change_code),
         (text::END_CODE, &mut p.end_code),
     ] {
-        heading(ui, label);
-        let edit = egui::TextEdit::multiline(code)
-            .code_editor()
-            .desired_rows(4)
-            .desired_width(f32::INFINITY);
-        c |= ui.name_inputs(label, |ui| ui.add(edit).changed());
+        section(ui, label, |ui| {
+            let edit = egui::TextEdit::multiline(code)
+                .code_editor()
+                .desired_rows(4)
+                .desired_width(f32::INFINITY);
+            c |= ui
+                .name_inputs(label, |ui| ui.add(edit))
+                .on_hover_text(text::PLACEHOLDERS)
+                .changed();
+        });
     }
     c
 }

@@ -1,0 +1,443 @@
+//! Rasterbilder laden und bearbeiten. Das Original bleibt immer unverändert.
+
+use base64::Engine;
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::io::Cursor;
+
+/// Mehr Bildpunkte je Seite bringen bei Stiftbreiten um 0,5 mm nichts.
+const MAX_SIDE: u32 = 2000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageError {
+    /// Format unbekannt oder Datei beschädigt
+    Decode(String),
+    Empty,
+}
+
+/// Bild in Farbe, Durchsichtiges auf Weiß.
+#[derive(Clone, PartialEq)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<[u8; 3]>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture({}x{})", self.width, self.height)
+    }
+}
+
+impl Picture {
+    pub fn decode(data: &[u8]) -> Result<Self, ImageError> {
+        let err = |e: image::ImageError| ImageError::Decode(e.to_string());
+        let reader = ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .map_err(|e| ImageError::Decode(e.to_string()))?;
+        let mut decoder = reader.into_decoder().map_err(err)?;
+        // Handyfotos sind oft nur per EXIF gedreht.
+        let orientation = decoder.orientation().map_err(err)?;
+        let mut img = DynamicImage::from_decoder(decoder).map_err(err)?;
+        img.apply_orientation(orientation);
+        Self::from_dynamic(img)
+    }
+
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, ImageError> {
+        let img = RgbaImage::from_raw(width, height, rgba).ok_or(ImageError::Empty)?;
+        Self::from_dynamic(img.into())
+    }
+
+    fn from_dynamic(mut img: DynamicImage) -> Result<Self, ImageError> {
+        if img.width() == 0 || img.height() == 0 {
+            return Err(ImageError::Empty);
+        }
+        if img.width().max(img.height()) > MAX_SIDE {
+            img = img.resize(MAX_SIDE, MAX_SIDE, image::imageops::FilterType::Triangle);
+        }
+        let img = img.into_rgba8();
+        let rgb = img
+            .pixels()
+            .map(|p| {
+                let a = u32::from(p.0[3]);
+                [0, 1, 2].map(|i| ((u32::from(p.0[i]) * a + 255 * (255 - a) + 127) / 255) as u8)
+            })
+            .collect();
+        Ok(Self {
+            width: img.width() as usize,
+            height: img.height() as usize,
+            rgb,
+        })
+    }
+}
+
+// In der Projektdatei steht das Bild als PNG in Base64.
+impl Serialize for Picture {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut png = Vec::new();
+        image::write_buffer_with_format(
+            &mut Cursor::new(&mut png),
+            self.rgb.as_flattened(),
+            self.width as u32,
+            self.height as u32,
+            image::ColorType::Rgb8,
+            image::ImageFormat::Png,
+        )
+        .map_err(serde::ser::Error::custom)?;
+        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(png))
+    }
+}
+
+impl<'de> Deserialize<'de> for Picture {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let text = String::deserialize(d)?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map_err(D::Error::custom)?;
+        Picture::decode(&png).map_err(|e| D::Error::custom(format!("{e:?}")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum Threshold {
+    #[default]
+    Off,
+    Otsu,
+    Fixed(f32),
+}
+
+/// Alle Bearbeitungen in der Reihenfolge, in der sie wirken. Helligkeit 0 = schwarz, 1 = weiß.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Adjust {
+    /// Abgeschnittener Anteil links, oben, rechts, unten
+    pub crop: [f32; 4],
+    /// Vierteldrehungen im Uhrzeigersinn
+    pub turns: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// Weichzeichnen, Radius in Bildpunkten
+    pub blur: f32,
+    pub sharpen: f32,
+    /// Tonwerte: wird zu Schwarz und zu Weiß
+    pub black: f32,
+    pub white: f32,
+    pub gamma: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub invert: bool,
+    /// Helleres als das wird reines Weiß. 1 schaltet es aus.
+    pub background: f32,
+    pub threshold: Threshold,
+}
+
+impl Default for Adjust {
+    fn default() -> Self {
+        Self {
+            crop: [0.0; 4],
+            turns: 0,
+            flip_h: false,
+            flip_v: false,
+            blur: 0.0,
+            sharpen: 0.0,
+            black: 0.0,
+            white: 1.0,
+            gamma: 1.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            invert: false,
+            background: 0.95,
+            threshold: Threshold::Off,
+        }
+    }
+}
+
+/// Bearbeitetes Graustufenbild. 0 = schwarz, 1 = weiß.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gray {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<f32>,
+}
+
+impl Gray {
+    pub fn new(width: usize, height: usize, f: impl Fn(usize, usize) -> f32) -> Self {
+        let data = (0..width * height)
+            .map(|i| f(i % width, i / width))
+            .collect();
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    pub fn at(&self, x: usize, y: usize) -> f32 {
+        self.data[y * self.width + x]
+    }
+
+    /// Bilinear, Koordinaten in Bildpunkten, Mitte des ersten Punkts bei 0,5. Außerhalb weiß.
+    pub fn sample(&self, x: f64, y: f64) -> f32 {
+        if !(x >= 0.0 && y >= 0.0 && x <= self.width as f64 && y <= self.height as f64) {
+            return 1.0;
+        }
+        let split = |v: f64, n: usize| {
+            let v = (v - 0.5).clamp(0.0, (n - 1) as f64);
+            let i = v.floor() as usize;
+            (i, (i + 1).min(n - 1), (v - i as f64) as f32)
+        };
+        let (x0, x1, fx) = split(x, self.width);
+        let (y0, y1, fy) = split(y, self.height);
+        let top = self.at(x0, y0) * (1.0 - fx) + self.at(x1, y0) * fx;
+        let bottom = self.at(x0, y1) * (1.0 - fx) + self.at(x1, y1) * fx;
+        top * (1.0 - fy) + bottom * fy
+    }
+
+    /// Drei Durchläufe eines Kastenfilters, fast eine Glockenkurve.
+    fn blur(&mut self, radius: f32) {
+        let r = (radius * 0.6).round().max(0.0) as usize;
+        if r == 0 {
+            return;
+        }
+        for _ in 0..3 {
+            let (w, h) = (self.width, self.height);
+            for row in self.data.chunks_mut(w) {
+                box_blur(row, r);
+            }
+            let mut col = vec![0.0; h];
+            for x in 0..w {
+                for y in 0..h {
+                    col[y] = self.data[y * w + x];
+                }
+                box_blur(&mut col, r);
+                for y in 0..h {
+                    self.data[y * w + x] = col[y];
+                }
+            }
+        }
+    }
+
+    /// Schwelle, die dunkle und helle Punkte am besten trennt.
+    pub fn otsu(&self) -> f32 {
+        let mut hist = [0f64; 256];
+        for v in &self.data {
+            hist[(v * 255.0).round().clamp(0.0, 255.0) as usize] += 1.0;
+        }
+        let total = self.data.len() as f64;
+        let sum: f64 = hist.iter().enumerate().map(|(i, n)| i as f64 * n).sum();
+        let (mut n0, mut s0) = (0.0, 0.0);
+        // Zwischen zwei Häufungen sind viele Schwellen gleich gut, dann gilt die Mitte.
+        let (mut best, mut first, mut last) = (-1.0, 0, 0);
+        for (i, n) in hist.iter().enumerate() {
+            n0 += n;
+            s0 += i as f64 * n;
+            let n1 = total - n0;
+            if n0 == 0.0 || n1 == 0.0 {
+                continue;
+            }
+            let d = s0 / n0 - (sum - s0) / n1;
+            let var = n0 * n1 * d * d;
+            if var > best * (1.0 + 1e-9) {
+                (best, first, last) = (var, i, i);
+            } else if var >= best * (1.0 - 1e-9) {
+                last = i;
+            }
+        }
+        if best < 0.0 {
+            return 0.5;
+        }
+        ((first + last) as f32 / 2.0 + 0.5) / 255.0
+    }
+}
+
+fn box_blur(line: &mut [f32], r: usize) {
+    let src = line.to_vec();
+    let last = src.len() - 1;
+    let get = |i: isize| src[i.clamp(0, last as isize) as usize];
+    let r = r as isize;
+    let mut sum: f32 = (-r..=r).map(get).sum();
+    for (i, out) in line.iter_mut().enumerate() {
+        *out = sum / (2 * r + 1) as f32;
+        let i = i as isize;
+        sum += get(i + r + 1) - get(i - r);
+    }
+}
+
+pub struct Processed {
+    pub gray: Gray,
+    /// Benutzte Schwelle, falls eine aktiv ist
+    pub threshold: Option<f32>,
+}
+
+/// Größe nach Zuschneiden und Drehen.
+pub fn output_size(p: &Picture, a: &Adjust) -> (usize, usize) {
+    let (_, _, w, h) = crop_rect(p, a);
+    if a.turns % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+fn crop_rect(p: &Picture, a: &Adjust) -> (usize, usize, usize, usize) {
+    let part = |lo: f32, hi: f32, n: usize| {
+        let lo = lo.clamp(0.0, 0.95);
+        let hi = hi.clamp(0.0, 0.98 - lo);
+        let start = ((lo * n as f32) as usize).min(n - 1);
+        let len = (((1.0 - lo - hi) * n as f32).round() as usize).clamp(1, n - start);
+        (start, len)
+    };
+    let (x, w) = part(a.crop[0], a.crop[2], p.width);
+    let (y, h) = part(a.crop[1], a.crop[3], p.height);
+    (x, y, w, h)
+}
+
+pub fn process(p: &Picture, a: &Adjust) -> Processed {
+    let (x0, y0, w, h) = crop_rect(p, a);
+    let (ow, oh) = output_size(p, a);
+    let mut g = Gray::new(ow, oh, |x, y| {
+        let x = if a.flip_h { ow - 1 - x } else { x };
+        let y = if a.flip_v { oh - 1 - y } else { y };
+        let (sx, sy) = match a.turns % 4 {
+            0 => (x, y),
+            1 => (y, h - 1 - x),
+            2 => (w - 1 - x, h - 1 - y),
+            _ => (w - 1 - y, x),
+        };
+        let [r, g, b] = p.rgb[(y0 + sy) * p.width + x0 + sx].map(|c| f32::from(c) / 255.0);
+        0.299 * r + 0.587 * g + 0.114 * b
+    });
+    g.blur(a.blur);
+    if a.sharpen > 0.0 {
+        let mut soft = g.clone();
+        soft.blur(2.0);
+        for (v, s) in g.data.iter_mut().zip(&soft.data) {
+            *v = (*v + (*v - s) * a.sharpen).clamp(0.0, 1.0);
+        }
+    }
+    let range = (a.white - a.black).max(0.004);
+    let gamma = 1.0 / a.gamma.max(0.05);
+    // Kontrast -1 macht einheitlich grau, 0 lässt alles, 1 vervierfacht
+    let slope = 4f32.powf(a.contrast.clamp(-1.0, 1.0)) * if a.contrast <= -1.0 { 0.0 } else { 1.0 };
+    for v in &mut g.data {
+        *v = ((*v - a.black) / range).clamp(0.0, 1.0).powf(gamma);
+        *v = ((*v + a.brightness - 0.5) * slope + 0.5).clamp(0.0, 1.0);
+        if a.invert {
+            *v = 1.0 - *v;
+        }
+        if *v >= a.background && a.background < 1.0 {
+            *v = 1.0;
+        }
+    }
+    let threshold = match a.threshold {
+        Threshold::Off => None,
+        Threshold::Otsu => Some(g.otsu()),
+        Threshold::Fixed(t) => Some(t),
+    };
+    if let Some(t) = threshold {
+        for v in &mut g.data {
+            *v = if *v < t { 0.0 } else { 1.0 };
+        }
+    }
+    Processed { gray: g, threshold }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture() -> Picture {
+        // 3x2 mit eindeutigen Grauwerten 0, 40, 80 / 120, 160, 200
+        Picture {
+            width: 3,
+            height: 2,
+            rgb: (0..6).map(|i| [i * 40; 3]).collect(),
+        }
+    }
+
+    fn values(a: Adjust) -> (usize, Vec<u8>) {
+        let g = process(&picture(), &a).gray;
+        let v = g.data.iter().map(|v| (v * 255.0).round() as u8).collect();
+        (g.width, v)
+    }
+
+    #[test]
+    fn drehen_spiegeln_zuschneiden() {
+        let a = Adjust::default();
+        assert_eq!(values(a), (3, vec![0, 40, 80, 120, 160, 200]));
+        assert_eq!(
+            values(Adjust { turns: 1, ..a }),
+            (2, vec![120, 0, 160, 40, 200, 80])
+        );
+        assert_eq!(
+            values(Adjust { turns: 3, ..a }),
+            (2, vec![80, 200, 40, 160, 0, 120])
+        );
+        assert_eq!(
+            values(Adjust { flip_h: true, ..a }),
+            (3, vec![80, 40, 0, 200, 160, 120])
+        );
+        let crop = [0.34, 0.0, 0.0, 0.5];
+        assert_eq!(values(Adjust { crop, ..a }), (2, vec![40, 80]));
+        // Unsinnige Werte lassen immer etwas übrig
+        let crop = [0.9, 0.9, 0.9, 0.9];
+        assert_eq!(values(Adjust { crop, ..a }).1.len(), 1);
+    }
+
+    #[test]
+    fn tonwerte() {
+        let a = Adjust::default();
+        assert_eq!(values(Adjust { invert: true, ..a }).1[5], 55);
+        assert_eq!(
+            values(Adjust {
+                background: 0.6,
+                ..a
+            })
+            .1,
+            [0, 40, 80, 120, 255, 255]
+        );
+        assert_eq!(values(Adjust { black: 0.5, ..a }).1[..3], [0, 0, 0]);
+        assert_eq!(
+            values(Adjust {
+                contrast: -1.0,
+                ..a
+            })
+            .1,
+            [128; 6]
+        );
+        let v = values(Adjust { gamma: 2.0, ..a }).1;
+        assert!(v[2] > 80 && v[0] == 0);
+    }
+
+    #[test]
+    fn otsu_trennt_zwei_haufen() {
+        let g = Gray::new(100, 10, |x, _| if x < 30 { 0.2 } else { 0.8 });
+        let t = g.otsu();
+        assert!((0.45..0.55).contains(&t), "{t}");
+        let flat = Gray::new(4, 4, |_, _| 0.7);
+        assert!(flat.otsu().is_finite());
+    }
+
+    #[test]
+    fn weichzeichnen_erhaelt_die_helligkeit() {
+        let mut g = Gray::new(41, 41, |x, y| if (x, y) == (20, 20) { 1.0 } else { 0.0 });
+        g.blur(4.0);
+        assert!((g.data.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+        assert!(g.at(20, 20) < 0.1 && (g.at(17, 20) - g.at(23, 20)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn durchsichtig_wird_weiss_und_muell_ein_fehler() {
+        let p = Picture::from_rgba(1, 1, vec![0, 0, 0, 0]).unwrap();
+        assert_eq!(p.rgb, [[255; 3]]);
+        assert!(matches!(
+            Picture::decode(b"kein bild"),
+            Err(ImageError::Decode(_))
+        ));
+        assert_eq!(Picture::from_rgba(2, 2, vec![0]), Err(ImageError::Empty));
+    }
+
+    #[test]
+    fn projektdatei_behaelt_das_bild() {
+        let p = picture();
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Picture>(&json).unwrap(), p);
+    }
+}

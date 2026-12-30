@@ -1,19 +1,32 @@
 //! Hintergrundarbeit. Ergebnisse kommen über einen Kanal zurück.
 
-use eframe::egui;
-use plotter_core::doc::PenJob;
+use eframe::egui::{self, ColorImage};
+use plotter_core::doc::{Generated, ImageSource, PenJob};
 use plotter_core::gcode::{self, Export};
 use plotter_core::geom::Rect;
+use plotter_core::method::{Cancelled, Control};
 use plotter_core::profile::Profile;
+use plotter_core::raster::{ImageError, Picture};
 use plotter_core::store::{self, LoadError};
 use plotter_core::svg::{self, SvgError, SvgImport};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 pub enum Done {
     Import {
         name: String,
         result: Result<SvgImport, SvgError>,
+    },
+    Image {
+        name: String,
+        result: Result<Picture, ImageError>,
+    },
+    /// Linien zu einem Bild. `source` zeigt, zu welchem Stand sie gehören.
+    Lines {
+        layer: u32,
+        source: Box<ImageSource>,
+        result: Result<Generated, Cancelled>,
     },
     ReadFailed {
         name: String,
@@ -50,13 +63,27 @@ fn file_name(path: &Path) -> String {
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
-fn read_svg(path: &Path, tolerance: f64) -> Done {
+/// SVG oder Rasterbild, unabhängig von der Dateiendung.
+fn import(name: String, data: &[u8], tolerance: f64) -> Done {
+    let head = &data[..data.len().min(4096)];
+    let is_svg = head.starts_with(&[0x1f, 0x8b]) || head.windows(4).any(|w| w == b"<svg");
+    if is_svg || name.to_lowercase().ends_with(".svg") {
+        Done::Import {
+            result: svg::import(data, tolerance),
+            name,
+        }
+    } else {
+        Done::Image {
+            result: Picture::decode(data),
+            name,
+        }
+    }
+}
+
+fn read_file(path: &Path, tolerance: f64) -> Done {
     let name = file_name(path);
     match std::fs::read(path) {
-        Ok(data) => Done::Import {
-            result: svg::import(&data, tolerance),
-            name,
-        },
+        Ok(data) => import(name, &data, tolerance),
         Err(e) => Done::ReadFailed {
             name,
             error: e.to_string(),
@@ -87,20 +114,42 @@ impl Jobs {
     pub fn open_dialog(&mut self, ctx: &egui::Context, tolerance: f64) {
         self.spawn(ctx, move || {
             rfd::FileDialog::new()
-                .add_filter("SVG", &["svg", "svgz"])
+                .add_filter(
+                    "Bilder und SVG",
+                    &["svg", "svgz", "png", "jpg", "jpeg", "webp", "bmp"],
+                )
                 .pick_file()
-                .map_or(Done::Cancelled, |p| read_svg(&p, tolerance))
+                .map_or(Done::Cancelled, |p| read_file(&p, tolerance))
         });
     }
 
     pub fn import_path(&mut self, ctx: &egui::Context, path: PathBuf, tolerance: f64) {
-        self.spawn(ctx, move || read_svg(&path, tolerance));
+        self.spawn(ctx, move || read_file(&path, tolerance));
     }
 
     pub fn import_data(&mut self, ctx: &egui::Context, name: String, data: String, tol: f64) {
-        self.spawn(ctx, move || Done::Import {
-            name,
-            result: svg::import(data.as_bytes(), tol),
+        self.spawn(ctx, move || import(name, data.as_bytes(), tol));
+    }
+
+    pub fn import_pixels(&mut self, ctx: &egui::Context, name: String, image: Arc<ColorImage>) {
+        self.spawn(ctx, move || {
+            let rgba = image
+                .pixels()
+                .iter()
+                .flat_map(|p| p.to_srgba_unmultiplied());
+            let [w, h] = image.resolution().map(|s| s as u32);
+            Done::Image {
+                result: Picture::from_rgba(w, h, rgba.collect()),
+                name,
+            }
+        });
+    }
+
+    pub fn generate(&mut self, ctx: &egui::Context, layer: u32, source: ImageSource, ctl: Control) {
+        self.spawn(ctx, move || Done::Lines {
+            layer,
+            result: source.generate(&ctl),
+            source: Box::new(source),
         });
     }
 

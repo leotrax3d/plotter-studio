@@ -4,7 +4,7 @@ use crate::app::{Stage, Studio};
 use crate::{text, theme};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Sense, Shape,
-    Stroke, StrokeKind, vec2,
+    Stroke, StrokeKind, pos2, vec2,
 };
 use plotter_core::geom::{Point, Polyline, Rect, pt};
 
@@ -21,6 +21,8 @@ pub struct View {
     zoom: f64,
     fit: bool,
     drag: Option<Drag>,
+    /// Zeiger auf dem Bett, für die Statusleiste
+    cursor: Option<Point>,
 }
 
 impl Default for View {
@@ -30,11 +32,16 @@ impl Default for View {
             zoom: 2.0,
             fit: true,
             drag: None,
+            cursor: None,
         }
     }
 }
 
 impl View {
+    pub fn status(&self) -> (Option<Point>, f64) {
+        (self.cursor, self.zoom)
+    }
+
     pub fn fit(&mut self) {
         self.fit = true;
     }
@@ -74,12 +81,13 @@ pub fn show(app: &mut Studio, ui: &mut egui::Ui) {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let map = navigate(app, ui, &response);
         background(app, &painter, map);
-        if app.stage == Stage::Image {
+        if matches!(app.stage, Stage::Image | Stage::Lines) {
             edit(app, ui, &response, &painter, map);
         } else {
             preview(app, &painter, map);
         }
-        overlay(app, ui, &response, &painter);
+        rulers(&painter, map, response.rect, response.hover_pos());
+        overlay(app, ui, &response, &painter, map);
     });
 }
 
@@ -119,6 +127,7 @@ fn navigate(app: &mut Studio, ui: &egui::Ui, r: &egui::Response) -> Map {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     (v.center, v.zoom) = (map.center, map.zoom);
+    v.cursor = r.hover_pos().map(|p| map.point(p));
     map
 }
 
@@ -127,20 +136,16 @@ fn background(app: &Studio, painter: &Painter, map: Map) {
     let bed = profile.bed();
     let bed_px = map.rect(&bed);
     painter.rect_filled(bed_px, 3.0, theme::BED);
-    let grid = Stroke::new(1.0, theme::GRID);
-    for i in 1..(bed.width() / 10.0).ceil() as i32 {
-        painter.vline(
-            map.pos(pt(f64::from(i) * 10.0, 0.0)).x,
-            bed_px.y_range(),
-            grid,
-        );
-    }
-    for i in 1..(bed.height() / 10.0).ceil() as i32 {
-        painter.hline(
-            bed_px.x_range(),
-            map.pos(pt(0.0, f64::from(i) * 10.0)).y,
-            grid,
-        );
+    if map.zoom > 1.2 {
+        let grid = Stroke::new(1.0, theme::GRID);
+        for i in 1..(bed.width() / 10.0).ceil() as i32 {
+            let x = map.pos(pt(f64::from(i) * 10.0, 0.0)).x;
+            painter.vline(x, bed_px.y_range(), grid);
+        }
+        for i in 1..(bed.height() / 10.0).ceil() as i32 {
+            let y = map.pos(pt(0.0, f64::from(i) * 10.0)).y;
+            painter.hline(bed_px.x_range(), y, grid);
+        }
     }
 
     let paper = map.rect(&app.project.paper.rect());
@@ -149,7 +154,7 @@ fn background(app: &Studio, painter: &Painter, map: Map) {
     // Alles auf Bett und Blatt, was der Stift nicht erreicht, abdunkeln.
     let area = map.rect(&profile.drawing_area());
     let all = bed_px.union(paper);
-    let shade = Color32::from_rgba_unmultiplied(120, 40, 35, 90);
+    let shade = Color32::from_black_alpha(110);
     for r in [
         egui::Rect::from_min_max(all.min, egui::pos2(all.max.x, area.min.y)),
         egui::Rect::from_min_max(egui::pos2(all.min.x, area.max.y), all.max),
@@ -166,18 +171,68 @@ fn background(app: &Studio, painter: &Painter, map: Map) {
             painter.rect_filled(r, 0.0, shade);
         }
     }
-    painter.rect_stroke(
-        bed_px,
-        3.0,
-        Stroke::new(1.0, theme::MUTED),
-        StrokeKind::Outside,
-    );
-    painter.rect_stroke(
-        area,
-        0.0,
-        Stroke::new(1.5, theme::ACCENT),
-        StrokeKind::Outside,
-    );
+    // Rand der Zeichenfläche gestrichelt, damit er sich von Auswahl und Blatt unterscheidet
+    let c = [
+        area.left_top(),
+        area.right_top(),
+        area.right_bottom(),
+        area.left_bottom(),
+    ];
+    let outline = [c[0], c[1], c[2], c[3], c[0]];
+    let stroke = Stroke::new(1.0, theme::MUTED);
+    painter.extend(Shape::dashed_line(&outline, stroke, 6.0, 4.0));
+}
+
+/// Lineale oben und links mit Zeigermarke, in mm.
+fn rulers(painter: &Painter, map: Map, r: egui::Rect, cursor: Option<Pos2>) {
+    const SIZE: f32 = 18.0;
+    let step = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0]
+        .into_iter()
+        .find(|s| s * map.zoom >= 45.0)
+        .unwrap_or(500.0);
+    let font = FontId::proportional(9.5);
+    let tick = Stroke::new(1.0, Color32::from_gray(95));
+    let top = egui::Rect::from_min_size(r.min, vec2(r.width(), SIZE));
+    let left = egui::Rect::from_min_size(r.min, vec2(SIZE, r.height()));
+    painter.rect_filled(left, 0.0, theme::RULER);
+    painter.rect_filled(top, 0.0, theme::RULER);
+    let (a, b) = (map.point(r.left_bottom()), map.point(r.right_top()));
+    let small = step / 5.0;
+    let ticks = |from: f64, to: f64| (from / small).ceil() as i64..=(to / small).floor() as i64;
+    for i in ticks(a.x, b.x) {
+        let x = map.pos(pt(i as f64 * small, 0.0)).x;
+        let big = i % 5 == 0;
+        let len = if big { SIZE } else { 4.0 };
+        painter.vline(x, top.bottom() - len..=top.bottom(), tick);
+        if big && x > r.left() + SIZE {
+            let label = format!("{:.0}", i as f64 * small);
+            let at = pos2(x + 3.0, top.top() + 1.0);
+            painter.text(at, Align2::LEFT_TOP, label, font.clone(), theme::MUTED);
+        }
+    }
+    for i in ticks(a.y, b.y) {
+        let y = map.pos(pt(0.0, i as f64 * small)).y;
+        let big = i % 5 == 0;
+        let len = if big { SIZE } else { 4.0 };
+        if y < top.bottom() {
+            continue;
+        }
+        painter.hline(left.right() - len..=left.right(), y, tick);
+        if big {
+            let label = format!("{:.0}", i as f64 * small);
+            let galley = painter.layout_no_wrap(label, font.clone(), theme::MUTED);
+            let at = pos2(left.left() + 2.0, y - 2.0);
+            let text = egui::epaint::TextShape::new(at, galley, theme::MUTED);
+            painter.add(text.with_angle(-std::f32::consts::FRAC_PI_2));
+        }
+    }
+    let corner = egui::Rect::from_min_size(r.min, vec2(SIZE, SIZE));
+    painter.rect_filled(corner, 0.0, theme::RULER);
+    if let Some(p) = cursor {
+        let mark = Stroke::new(1.0, theme::ACCENT);
+        painter.vline(p.x, top.y_range(), mark);
+        painter.hline(left.x_range(), p.y, mark);
+    }
 }
 
 /// Zeichnet einen Linienzug. Punkte, die am Bildschirm zusammenfallen, entfallen.
@@ -228,67 +283,131 @@ fn hit(lines: &[Polyline], p: Point, radius: f64) -> bool {
     })
 }
 
-fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, map: Map) {
-    let placed: Vec<(u32, bool, Vec<Polyline>, Stroke)> = app
-        .project
-        .layers
-        .iter()
-        .filter(|l| l.visible)
+struct Item {
+    id: u32,
+    locked: bool,
+    lines: Vec<Polyline>,
+    stroke: Stroke,
+    /// Ecken eines Bildes, oben links beginnend im Uhrzeigersinn
+    quad: Option<[Point; 4]>,
+}
+
+impl Item {
+    fn hit(&self, p: Point, zoom: f64) -> bool {
+        let inside = |q: &[Point; 4]| {
+            let side = |i: usize| {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) <= 0.0
+            };
+            (0..4).all(side) || (0..4).all(|i| !side(i))
+        };
+        let radius = (6.0 + f64::from(self.stroke.width) / 2.0) / zoom;
+        self.quad
+            .as_ref()
+            .map_or_else(|| hit(&self.lines, p, radius), inside)
+    }
+}
+
+fn items(app: &Studio, map: Map) -> Vec<Item> {
+    let visible = app.project.layers.iter().filter(|l| l.visible);
+    visible
         .map(|l| {
             let pen = app.project.pens.iter().find(|p| p.id == l.pen);
             let (color, width) = pen.map_or(([0; 3], 0.5), |p| (p.color, p.width));
-            (l.id, l.locked, l.placed(), pen_stroke(color, width, map))
+            let quad = l.image.as_ref().map(|i| {
+                let h = i.size() * 0.5;
+                [pt(-h.x, h.y), pt(h.x, h.y), pt(h.x, -h.y), pt(-h.x, -h.y)]
+                    .map(|p| l.placement.apply(p))
+            });
+            Item {
+                id: l.id,
+                locked: l.locked,
+                lines: l.placed(),
+                stroke: pen_stroke(color, width, map),
+                quad,
+            }
         })
-        .collect();
-    for (_, _, lines, stroke) in &placed {
-        for line in lines {
-            polyline(painter, map, line, *stroke);
+        .collect()
+}
+
+fn image(app: &Studio, painter: &Painter, map: Map, item: &Item, tint: Color32) {
+    let (Some(quad), Some(texture)) = (item.quad, app.texture(item.id)) else {
+        return;
+    };
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    for (p, (u, v)) in quad.into_iter().zip(uv) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: map.pos(p),
+            uv: pos2(u, v),
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, map: Map) {
+    let items = items(app, map);
+    for item in &items {
+        let as_image = item.quad.is_some() && app.stage == Stage::Image;
+        if as_image {
+            image(app, painter, map, item, Color32::WHITE);
+            continue;
+        }
+        if app.show_image {
+            image(app, painter, map, item, Color32::from_white_alpha(70));
+        }
+        for line in &item.lines {
+            polyline(painter, map, line, item.stroke);
         }
     }
 
     let area = app.project.profile.drawing_area();
-    let mut handles: Option<(egui::Rect, Point)> = None;
-    if let Some((_, _, lines, _)) = placed.iter().find(|p| Some(p.0) == app.selected)
-        && let Some(b) = plotter_core::geom::bounds(lines)
-    {
+    let selected = app.selected;
+    let bounds = app
+        .selected_layer()
+        .filter(|l| l.visible)
+        .and_then(|l| l.placed_bounds());
+    let handles = bounds.map(|b| {
         let color = if area.contains_rect(&b, 0.001) {
-            theme::TRAVEL
+            theme::ACCENT
         } else {
             theme::ERROR
         };
-        let px = map.rect(&b).expand(4.0);
-        painter.rect_stroke(px, 0.0, Stroke::new(1.5, color), StrokeKind::Middle);
+        let px = map.rect(&b);
+        painter.rect_stroke(px, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
         for c in corners(px) {
-            let square = egui::Rect::from_center_size(c, vec2(9.0, 9.0));
-            painter.rect_filled(square, 2.0, Color32::WHITE);
-            painter.rect_stroke(square, 2.0, Stroke::new(1.5, color), StrokeKind::Inside);
+            let square = egui::Rect::from_center_size(c, vec2(7.0, 7.0));
+            painter.rect_filled(square, 0.0, Color32::WHITE);
+            painter.rect_stroke(square, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
         }
-        handles = Some((px, b.center()));
-    }
+        (px, b.center())
+    });
 
     let near_handle =
-        |p: Pos2| handles.is_some_and(|(px, _)| corners(px).iter().any(|c| c.distance(p) < 10.0));
+        |p: Pos2| handles.is_some_and(|(px, _)| corners(px).iter().any(|c| c.distance(p) < 9.0));
     if let Some(p) = r.hover_pos()
+        && let Some((px, _)) = handles
         && near_handle(p)
     {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+        let d = p - px.center();
+        ui.ctx().set_cursor_icon(if d.x * d.y > 0.0 {
+            CursorIcon::ResizeNwSe
+        } else {
+            CursorIcon::ResizeNeSw
+        });
     }
 
     if ui.input(|i| i.key_down(Key::Space)) {
         app.view.drag = None;
         return;
     }
-    let press = ui.input(|i| i.pointer.press_origin());
     let find = |p: Pos2| {
         let q = map.point(p);
-        let hits = |l: &&(u32, bool, Vec<Polyline>, Stroke)| {
-            !l.1 && hit(
-                &l.2,
-                q,
-                6.0 / map.zoom + f64::from(l.3.width) / 2.0 / map.zoom,
-            )
-        };
-        placed.iter().rev().find(hits).map(|l| l.0)
+        let mut top = items.iter().rev();
+        top.find(|i| !i.locked && i.hit(q, map.zoom)).map(|i| i.id)
     };
     if r.clicked()
         && let Some(p) = r.interact_pointer_pos()
@@ -296,7 +415,7 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
         app.selected = find(p);
     }
     if r.drag_started_by(PointerButton::Primary)
-        && let Some(p) = press
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
     {
         if near_handle(p)
             && let Some((_, center)) = handles
@@ -308,16 +427,12 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
             });
         } else {
             let inside = handles.is_some_and(|(px, _)| px.contains(p));
-            if !inside {
-                app.selected = find(p);
-            }
+            app.selected = if inside { selected } else { find(p) };
             let q = map.point(p);
-            app.view.drag = app
-                .selected_layer()
-                .filter(|l| !l.locked)
-                .map(|l| Drag::Move {
-                    grab: q - l.placement.center,
-                });
+            let layer = app.selected_layer().filter(|l| !l.locked);
+            app.view.drag = layer.map(|l| Drag::Move {
+                grab: q - l.placement.center,
+            });
         }
     }
     if r.dragged_by(PointerButton::Primary)
@@ -376,7 +491,7 @@ fn preview(app: &Studio, painter: &Painter, map: Map) {
     }
 }
 
-fn overlay(app: &Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter) {
+fn overlay(app: &Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, map: Map) {
     if ui.input(|i| !i.raw.hovered_files.is_empty()) {
         let inner = r.rect.shrink(12.0);
         painter.rect_filled(inner, 8.0, Color32::from_black_alpha(170));
@@ -395,11 +510,15 @@ fn overlay(app: &Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter) {
             Color32::WHITE,
         );
     } else if app.project.layers.is_empty() && app.stage != Stage::Calibrate {
-        let font = FontId::proportional(15.0);
-        let at = r.rect.center();
-        let galley = painter.layout_no_wrap(text::NO_LAYERS.into(), font, Color32::from_gray(235));
-        let rect = Align2::CENTER_CENTER.anchor_size(at, galley.size());
-        painter.rect_filled(rect.expand2(vec2(16.0, 10.0)), 6.0, theme::PANEL);
-        painter.galley(rect.min, galley, Color32::WHITE);
+        let paper = app.project.paper.rect();
+        let at = map.pos(paper.center());
+        let font = FontId::proportional(14.0);
+        painter.text(
+            at,
+            Align2::CENTER_CENTER,
+            text::EMPTY,
+            font,
+            Color32::from_gray(150),
+        );
     }
 }

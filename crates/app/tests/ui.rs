@@ -78,7 +78,7 @@ fn ziehen_verschiebt_und_ausserhalb_blockiert() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::E);
     settle(&mut h);
     assert_eq!(h.state().stage, Stage::Export);
-    h.get_by_label(text::BLOCKED);
+    h.get_by_label(text::REPORT);
 }
 
 #[test]
@@ -129,6 +129,60 @@ fn einmessen_und_profil_merken() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Kugel mit Verlauf auf weißem Grund
+fn ball() -> egui::Event {
+    let image = egui::ColorImage::from_gray_iter(
+        [400, 300],
+        (0..400 * 300).map(|i| {
+            let (x, y) = (f64::from(i % 400) - 200.0, f64::from(i / 400) - 150.0);
+            let light = 1.0 - ((x + 45.0).hypot(y + 45.0) / 190.0).min(1.0);
+            if x.hypot(y) < 120.0 {
+                (light * 255.0) as u8
+            } else {
+                255
+            }
+        }),
+    );
+    egui::Event::PasteImage(std::sync::Arc::new(image))
+}
+
+#[test]
+fn bild_einfuegen_bearbeiten_skalieren() {
+    use plotter_core::raster::Threshold;
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    let count = |h: &Harness<'_, Studio>| h.state().project.layers[0].lines.len();
+    let before = count(&h);
+    assert!(before > 50);
+    assert!(!h.state().current_export().unwrap().report.blocked());
+
+    // Kleiner skaliert bleibt der Linienabstand gleich, also gibt es weniger Linien.
+    h.state_mut().project.layers[0].placement.scale = pt(0.5, 0.5);
+    h.state_mut().touch();
+    settle(&mut h);
+    let l = &h.state().project.layers[0];
+    assert_eq!(l.placement.scale, pt(1.0, 1.0));
+    assert!(count(&h) < before * 2 / 3, "{before} {}", count(&h));
+
+    // Schnelle Änderungen hintereinander: Es zählt die letzte.
+    for i in 0..10 {
+        let image = h.state_mut().project.layers[0].image.as_mut().unwrap();
+        image.adjust.threshold = Threshold::Fixed(0.1 * i as f32);
+        h.state_mut().touch();
+        h.step();
+    }
+    h.state_mut().project.layers[0]
+        .image
+        .as_mut()
+        .unwrap()
+        .adjust
+        .threshold = Threshold::Fixed(0.0);
+    h.state_mut().touch();
+    settle(&mut h);
+    assert_eq!(count(&h), 0);
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -152,6 +206,11 @@ fn bildschirmfotos() {
     shot(&mut h, "fehler.png");
     h.state_mut().profile_open = true;
     shot(&mut h, "profil.png");
+    let mut h = app();
+    h.event(ball());
+    shot(&mut h, "foto.png");
+    h.state_mut().set_stage(Stage::Lines);
+    shot(&mut h, "linien.png");
     let mut h = app();
     h.state_mut().set_stage(Stage::Calibrate);
     shot(&mut h, "einmessen.png");

@@ -1,132 +1,166 @@
 //! Alle Texte der Oberfläche an einer Stelle.
 
+use crate::app::Stage;
 use plotter_core::calib::Step;
 use plotter_core::gcode::check::IssueKind;
+use plotter_core::raster::ImageError;
 use plotter_core::store::LoadError;
 use plotter_core::svg::{SvgError, SvgNote};
 
 pub const APP: &str = "Plotter-Studio";
 
-pub const STAGE_IMAGE: &str = "Bild";
-pub const STAGE_PREVIEW: &str = "Vorschau";
-pub const STAGE_EXPORT: &str = "Export";
+pub const STAGES: [(Stage, &str); 4] = [
+    (Stage::Image, "Bild"),
+    (Stage::Lines, "Linien"),
+    (Stage::Preview, "Vorschau"),
+    (Stage::Export, "Export"),
+];
+pub const IMPORT: &str = "Importieren …";
 pub const PROFILE: &str = "Drucker …";
-pub const FIT: &str = "Alles zeigen";
+pub const CALIBRATE: &str = "Einmessen";
+pub const DROP_HERE: &str = "Hier ablegen";
+pub const EMPTY: &str = "Bild oder SVG hierher ziehen";
+pub const CLIPBOARD: &str = "Zwischenablage";
+pub const BUSY: &str = "Berechnung";
 
 pub const LAYERS: &str = "Ebenen";
-pub const IMPORT: &str = "SVG importieren …";
-pub const IMPORT_HINT: &str = "Datei öffnen (Strg+O), ins Fenster ziehen oder einfügen (Strg+V)";
-pub const NO_LAYERS: &str = "Noch nichts da. Importiere ein SVG, um zu beginnen.";
-pub const DROP_HERE: &str = "Hier ablegen";
 pub const SHOW: &str = "Ein- oder ausblenden";
 pub const DELETE: &str = "Löschen";
 
-pub const SELECTION: &str = "Auswahl";
-pub const NO_SELECTION: &str = "Klick auf ein Objekt, um es zu bearbeiten.";
-pub const POSITION: &str = "Mitte";
+pub const TRANSFORM: &str = "Lage";
+pub const POSITION: &str = "Position";
 pub const SIZE: &str = "Größe";
 pub const ROTATION: &str = "Drehung";
 pub const FIT_PAPER: &str = "In Blatt einpassen";
-pub const PAPER: &str = "Papier";
-pub const PAPER_ORIGIN: &str = "Ecke vorne links";
+
+pub const GEOMETRY: &str = "Zuschnitt";
+pub const CROP: [&str; 4] = ["Links", "Oben", "Rechts", "Unten"];
+pub const TURN_LEFT: &str = "−90°";
+pub const TURN_RIGHT: &str = "+90°";
+pub const FLIP_H: &str = "Horiz.";
+pub const FLIP_V: &str = "Vert.";
+pub const TONES: &str = "Tonwerte";
+pub const BRIGHTNESS: &str = "Helligkeit";
+pub const CONTRAST: &str = "Kontrast";
+pub const GAMMA: &str = "Gamma";
+pub const BLACK: &str = "Schwarzpunkt";
+pub const WHITE: &str = "Weißpunkt";
+pub const BACKGROUND: &str = "Hintergrund ab";
+pub const INVERT: &str = "Invertieren";
+pub const DETAIL: &str = "Schärfe";
+pub const BLUR: &str = "Weichzeichnen";
+pub const SHARPEN: &str = "Schärfen";
+pub const THRESHOLD: &str = "Schwellwert";
+pub const THRESHOLD_MODES: [(i32, &str); 3] = [(0, "Aus"), (1, "Automatisch"), (2, "Manuell")];
+pub const THRESHOLD_VALUE: &str = "Schwelle";
+pub const RESET_IMAGE: &str = "Bearbeitung zurücksetzen";
+
+pub const PAPER: &str = "Blatt";
+pub const FORMATS: [(usize, &str); 4] = [(0, "A4"), (1, "A5"), (2, "A6"), (3, "Eigenes")];
+pub const ORIENTATION: [(bool, &str); 2] = [(true, "Quer"), (false, "Hoch")];
+
+pub const METHOD: &str = "Verfahren";
+pub const METHODS: [(i32, &str); 2] = [(0, "Konturen"), (1, "Schraffur")];
+pub const LEVELS: &str = "Stufen";
+pub const SIMPLIFY: &str = "Vereinfachen";
+pub const MIN_LENGTH: &str = "Mindestlänge";
+pub const SPACING: &str = "Abstand";
+pub const ANGLE: &str = "Winkel";
+pub const LAYERS_TONE: &str = "Lagen";
+pub const CROSS: &str = "Über Kreuz";
+pub const SHOW_IMAGE: &str = "Bild unterlegen";
+pub const RESULT: &str = "Ergebnis";
+pub const LINES: &str = "Linien";
+
 pub const PEN: &str = "Stift";
 pub const NAME: &str = "Name";
 pub const COLOR: &str = "Farbe";
 pub const WIDTH: &str = "Strichbreite";
 pub const SPEED: &str = "Tempo";
-pub const TOLERANCE: &str = "Kurventoleranz";
-pub const TOLERANCE_HINT: &str = "Größte Abweichung von der Kurve. Gilt für den nächsten Import.";
 
-pub const PREVIEW_HINT: &str =
-    "Die Vorschau zeigt den fertigen G-Code nach dem Einlesen, also das, was der Drucker ausführt.";
-pub const SHOW_TRAVEL: &str = "Leerfahrten zeigen";
+pub const DISPLAY: &str = "Anzeige";
+pub const SHOW_TRAVEL: &str = "Leerfahrten";
+pub const STATS: &str = "Statistik";
 pub const STAT_DRAW: &str = "Zeichenweg";
 pub const STAT_TRAVEL: &str = "Leerweg";
 pub const STAT_LIFTS: &str = "Stifthübe";
-pub const STAT_TIME: &str = "Dauer etwa";
-pub const STALE: &str = "Berechne …";
+pub const STAT_TIME: &str = "Dauer";
 
-pub const REPORT: &str = "Prüfbericht";
-pub const ALL_GOOD: &str = "Alle Sicherheitsprüfungen bestanden";
-pub const BLOCKED: &str = "Export blockiert";
+pub const REPORT: &str = "Prüfung";
+pub const ALL_GOOD: &str = "Keine Fehler";
 pub const SAVE_GCODE: &str = "G-Code speichern …";
-pub const BEFORE_START: &str = "Vor dem Start am Drucker";
+pub const BEFORE_START: &str = "Vor dem Start";
 /// Was der G-Code nicht verhindern kann.
 pub const BEFORE_START_LIST: [&str; 5] = [
-    "Kassette abnehmen. Der Drucker tastet beim Homing mit der Düse an.",
-    "Düse abkühlen lassen. Die Kassette verdeckt den Kühllüfter.",
-    "Crash-Erkennung ausschalten. Sie würde mit eingesetztem Stift neu homen.",
-    "Filamentsensor ausschalten. Er kann einen Filamentwechsel auslösen, der heizt.",
-    "Nach Stromausfall nicht fortsetzen: Kassette abnehmen und neu starten.",
+    "Kassette abgenommen",
+    "Düse kalt",
+    "Crash-Erkennung aus",
+    "Filamentsensor aus",
+    "Nach Stromausfall nie fortsetzen",
 ];
 
-pub const PROFILE_TITLE: &str = "Druckerprofil";
+pub const PROFILE_TABS: [(usize, &str); 3] = [(0, "Drucker"), (1, "Vorlagen"), (2, "Profile")];
 pub const CLOSE: &str = "Schließen";
 pub const RESET: &str = "Standardwerte";
-pub const TAB_MACHINE: &str = "Maße und Höhen";
-pub const TAB_TEMPLATES: &str = "Vorlagen";
+pub const MACHINE: &str = "Maße";
 pub const BED: &str = "Bett";
-pub const Z_MAX: &str = "Größtes Z";
-pub const OFFSET: &str = "Stift relativ zur Düse";
-pub const MIN_Y: &str = "Kleinstes Y der Düse";
+pub const Z_MAX: &str = "Z maximal";
+pub const OFFSET: &str = "Stiftversatz";
+pub const MIN_Y: &str = "Düse Y min.";
+pub const AREA: &str = "Zeichenfläche";
+pub const HEIGHTS: &str = "Stifthöhen";
+pub const CONTACT: &str = "Kontakt Z";
+pub const PRESS: &str = "Andruck";
+pub const LIFT: &str = "Abheben";
 pub const SPRING: &str = "Federweg";
-pub const CONTACT: &str = "Kontakt bei Z";
-pub const PRESS: &str = "Stift unten, tiefer als Kontakt";
-pub const LIFT: &str = "Stift oben, höher als Kontakt";
-pub const CHANGE_POS: &str = "Wechselposition der Düse";
-pub const CHANGE_Z: &str = "Bett beim Wechsel auf Z";
-pub const TRAVEL_SPEED: &str = "Tempo Leerfahrt";
-pub const Z_SPEED: &str = "Tempo Z";
-pub const ACCEL: &str = "Beschleunigung (Zeitschätzung)";
-pub const START_CODE: &str = "Start, bis zur ersten Kassette";
+pub const CHANGE: &str = "Kassettenwechsel";
+pub const NOZZLE: &str = "Düse";
+pub const BED_Z: &str = "Bett Z";
+pub const SPEEDS: &str = "Bewegung";
+pub const TRAVEL_SPEED: &str = "Leerfahrt";
+pub const Z_SPEED: &str = "Z-Achse";
+pub const ACCEL: &str = "Beschleunig.";
+pub const START_CODE: &str = "Start";
 pub const CHANGE_CODE: &str = "Kassettenwechsel";
 pub const END_CODE: &str = "Ende";
-pub const PLACEHOLDERS: &str = "Platzhalter: {farbe} {z_wechsel} {wechsel_x} {wechsel_y} {z_oben} {z_unten} {f_z} {f_leer}. Die Sicherheitsprüfung gilt auch für geänderte Vorlagen.";
-
-pub const TAB_FILES: &str = "Speichern und Teilen";
-pub const PROFILE_HINT: &str = "Das aktuelle Profil wird automatisch gemerkt. Hier kannst du mehrere unter ihrem Namen ablegen oder weitergeben.";
-pub const PROFILE_STORE: &str = "Unter diesem Namen ablegen";
-pub const PROFILE_IMPORT: &str = "Aus Datei …";
-pub const PROFILE_EXPORT: &str = "In Datei …";
-pub const PROFILE_SAVED: &str = "Abgelegte Profile";
-pub const PROFILE_NONE: &str = "Noch keine.";
+pub const PLACEHOLDERS: &str =
+    "{farbe} {z_wechsel} {wechsel_x} {wechsel_y} {z_oben} {z_unten} {f_z} {f_leer}";
+pub const PROFILE_CURRENT: &str = "Aktuell";
+pub const PROFILE_STORE: &str = "Speichern";
+pub const PROFILE_IMPORT: &str = "Importieren …";
+pub const PROFILE_EXPORT: &str = "Exportieren …";
+pub const PROFILE_SAVED: &str = "Gespeichert";
 pub const PROFILE_LOAD: &str = "Laden";
 pub const LAST_PROFILE: &str = "Das zuletzt benutzte Profil";
 
-pub const CALIBRATE: &str = "Einmessen";
 pub const CAL_STEPS: [(Step, &str); 4] = [
-    (Step::Height, "1 Höhe"),
-    (Step::Offset, "2 Versatz"),
-    (Step::Border, "3 Rand"),
-    (Step::Scale, "4 Maßstab"),
+    (Step::Height, "Höhe"),
+    (Step::Offset, "Versatz"),
+    (Step::Border, "Rand"),
+    (Step::Scale, "Maßstab"),
 ];
+pub const CAL_TEST: &str = "Test";
 pub const CAL_EVALUATE: &str = "Auswertung";
 pub const CAL_APPLY: &str = "Übernehmen";
-pub const CAL_FROM: &str = "Beginn über Kontakt";
-pub const CAL_TO: &str = "Ende unter Kontakt";
+pub const CAL_FROM: &str = "Über Kontakt";
+pub const CAL_TO: &str = "Unter Kontakt";
 pub const CAL_STEP: &str = "Stufe";
-pub const CAL_VISIBLE: &str = "Sichtbare Striche";
-pub const CAL_MEASURED: &str = "Gemessene Mitte";
-pub const CAL_SIDES: &str = "Gemessene Kanten";
-pub const CAL_BORDER_DONE: &str = "Blieb alles frei? Dann ist die Zeichenfläche richtig eingestellt. Wenn nicht, passe unter „Drucker …“ das kleinste Y der Düse oder den Versatz an und fahre den Rand noch einmal ab.";
-pub const CAL_SCALE_OK: &str = "Der Maßstab stimmt.";
-pub const CAL_NONE_VISIBLE: &str = "Kein Strich zu sehen: Der Kontaktpunkt liegt tiefer als getestet. Senke „Kontakt bei Z“ im Druckerprofil um 1 mm und teste noch einmal.";
-pub const CAL_ALL_VISIBLE: &str = "Alle Striche zu sehen: Der Kontaktpunkt liegt höher als getestet. Erhöhe „Kontakt bei Z“ im Druckerprofil um 1 mm und teste noch einmal.";
+pub const CAL_VISIBLE: &str = "Striche";
+pub const CAL_CONTACT: &str = "Kontakt Z";
+pub const CAL_TARGET: &str = "Soll";
+pub const CAL_MEASURED: &str = "Gemessen";
+pub const CAL_OFFSET: &str = "Versatz neu";
+pub const CAL_DEVIATION: &str = "Abweichung";
+pub const CAL_ALL_VISIBLE: &str =
+    "Kontakt liegt höher als getestet. Kontakt Z um 1 mm erhöhen und wiederholen.";
 
-pub fn cal_intro(s: Step) -> &'static str {
+/// Die eine Handlung, die dieser Schritt vom Nutzer braucht.
+pub fn cal_task(s: Step) -> &'static str {
     match s {
-        Step::Height => {
-            "Der Stift zeichnet kurze Striche von links nach rechts, jeder etwas tiefer als der vorige. Zähle danach, wie viele sauber auf dem Papier zu sehen sind."
-        }
-        Step::Offset => {
-            "Der Stift zeichnet ein Kreuz. Miss seine Mitte von der linken und der vorderen Bettkante aus."
-        }
-        Step::Border => {
-            "Der Stift fährt den Rand der Zeichenfläche langsam ab, ohne das Papier zu berühren. Halte die Hand am Drehknopf und beobachte Tür, Kassette und Rahmen."
-        }
-        Step::Scale => {
-            "Der Stift zeichnet ein Quadrat mit 100 mm Kantenlänge. Miss Breite und Tiefe."
-        }
+        Step::Height => "Sichtbare Striche von rechts zählen",
+        Step::Offset => "Kreuzmitte ab linker und vorderer Bettkante messen",
+        Step::Border => "Tür, Kassette und Rahmen beobachten",
+        Step::Scale => "Breite und Tiefe des Quadrats messen",
     }
 }
 
@@ -140,25 +174,19 @@ pub fn calibration_file(s: Step) -> &'static str {
 }
 
 pub fn cal_heights(n: usize, first: f64, last: f64) -> String {
-    format!("{n} Striche von Z {first:.2} bis Z {last:.2}")
+    format!("{n} Striche, Z {first:.2} bis {last:.2}")
 }
 
-pub fn cal_contact(z: f64) -> String {
-    format!("Kontakt bei Z {z:.2}")
+pub fn z(z: f64) -> String {
+    format!("{z:.2} mm")
 }
 
-pub fn cal_target(x: f64, y: f64) -> String {
-    format!("Soll: X {x:.0} mm, Y {y:.0} mm")
+pub fn xy(x: f64, y: f64) -> String {
+    format!("X {x:.2}   Y {y:.2}")
 }
 
-pub fn cal_offset(x: f64, y: f64) -> String {
-    format!("Neuer Versatz: X {x:.2} mm, Y {y:.2} mm")
-}
-
-pub fn cal_scale_off(x: f64, y: f64) -> String {
-    format!(
-        "Abweichung: X {x:+.2} %, Y {y:+.2} %. Prüfe zuerst, ob der Stift in der Kassette wackelt und das Blatt fest liegt. Die App gleicht den Maßstab nicht aus."
-    )
+pub fn percent(x: f64, y: f64) -> String {
+    format!("X {x:+.2} %   Y {y:+.2} %")
 }
 
 pub fn profile_loaded(name: &str) -> String {
@@ -181,24 +209,48 @@ pub fn load_error(name: &str, e: &LoadError) -> String {
     }
 }
 
-pub const LANDSCAPE: &str = "Quer";
-
-pub fn drawing_area(w: f64, h: f64) -> String {
-    format!("Zeichenfläche {w:.0} × {h:.0} mm")
+pub fn dimensions(w: f64, h: f64) -> String {
+    format!("{w:.0} × {h:.0} mm")
 }
 
-pub fn paper_too_big(w: f64, h: f64) -> String {
-    format!(
-        "Das Blatt ragt über die Zeichenfläche ({w:.0} × {h:.0} mm) hinaus. Nur der Teil darin ist erreichbar."
-    )
+pub fn cursor(x: f64, y: f64) -> String {
+    format!("X {x:.1}   Y {y:.1} mm")
 }
 
-pub fn paper_bigger_than_bed(w: f64, h: f64) -> String {
-    format!("Das Blatt ist größer als das Bett ({w:.0} × {h:.0} mm) und liegt nicht ganz auf.")
+/// 100 % entsprechen 96 Bildpunkten je Zoll.
+pub fn zoom(px_per_mm: f64) -> String {
+    format!("{:.0} %", px_per_mm * 25.4 / 96.0 * 100.0)
+}
+
+pub fn metres(mm: f64) -> String {
+    format!("{:.2} m", mm / 1000.0)
+}
+
+pub fn bigger_than_bed(bw: f64, bh: f64, w: f64, h: f64) -> String {
+    format!("Größer als das Bett ({bw:.0} × {bh:.0} mm). Zeichenbar sind {w:.0} × {h:.0} mm.")
+}
+
+pub fn bigger_than_area(w: f64, h: f64) -> String {
+    format!("Ragt über die Zeichenfläche ({w:.0} × {h:.0} mm) hinaus.")
 }
 
 pub fn heights(down: f64, up: f64) -> String {
-    format!("Stift unten Z {down:.2}, Stift oben Z {up:.2}")
+    format!("unten {down:.2}   oben {up:.2}")
+}
+
+pub fn image_error(name: &str, e: &ImageError) -> String {
+    match e {
+        ImageError::Decode(e) => {
+            format!(
+                "{name} ist kein lesbares Bild ({e}). Möglich sind PNG, JPEG, WebP, BMP und SVG."
+            )
+        }
+        ImageError::Empty => format!("{name} enthält keine Bildpunkte."),
+    }
+}
+
+pub fn image_imported(name: &str, w: usize, h: usize) -> String {
+    format!("{name} importiert: {w} × {h} Bildpunkte")
 }
 
 pub fn imported(name: &str, lines: usize) -> String {
@@ -271,7 +323,7 @@ pub fn issue(k: &IssueKind) -> String {
         K::RelativeMode => "G91 (relative Fahrt) ist nicht erlaubt, weil sich die Position dann nicht prüfen lässt.".into(),
         K::CommandTooLong => "Der Befehl ist länger als 95 Zeichen, die Firmware würde ihn abschneiden. Kürze den Hinweistext.".into(),
         K::HintSwallowed => "Der Hinweis beginnt mit Buchstabe und Ziffer. Die Firmware hält das für einen Parameter. Stelle ein Wort davor.".into(),
-        K::NothingToDraw => "Es gibt nichts zu zeichnen. Importiere ein SVG oder blende eine Ebene ein.".into(),
+        K::NothingToDraw => "Es gibt nichts zu zeichnen. Importiere ein Bild oder blende eine Ebene ein.".into(),
         K::NoModelCheck => "Die Modellprüfung M862.3 P \"COREONE\" fehlt oder ist verändert.".into(),
         K::HeatersNotOff => "Düse und Bett müssen vor dem Homing auf 0 gesetzt werden (M104 S0 und M140 S0).".into(),
         K::NoAbsoluteMode => "G90 fehlt vor der ersten Fahrt.".into(),
