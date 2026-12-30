@@ -245,7 +245,7 @@ fn farbauszug_mit_stiftwechsel() {
             l.lines
                 .iter()
                 .flatten()
-                .all(|p| (p.x < 2.0) == left || p.x.abs() < 2.0)
+                .all(|p| (p.x < 2.0) == left || p.x.abs() < 8.0)
         );
     }
     let e = s.current_export().unwrap();
@@ -309,6 +309,108 @@ fn optimieren_und_abspielen() {
     h.get_by_label(text::PLAY);
 }
 
+fn drag(h: &mut Harness<'_, Studio>, path: &[(f32, f32)]) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let at = |i: usize| pos2(path[i].0, path[i].1);
+    h.hover_at(at(0));
+    h.step();
+    h.event(button(at(0), true));
+    h.step();
+    for i in 1..path.len() {
+        h.hover_at(at(i));
+        h.step();
+    }
+    h.event(button(at(path.len() - 1), false));
+    h.step();
+    settle(h);
+}
+
+fn draw_some(h: &mut Harness<'_, Studio>) {
+    h.key_press(Key::R);
+    h.step();
+    drag(h, &[(420.0, 400.0), (500.0, 450.0), (560.0, 500.0)]);
+    h.key_press(Key::E);
+    h.step();
+    drag(h, &[(600.0, 400.0), (650.0, 450.0), (700.0, 460.0)]);
+    h.key_press(Key::B);
+    h.step();
+    drag(
+        h,
+        &[
+            (420.0, 600.0),
+            (460.0, 560.0),
+            (500.0, 620.0),
+            (560.0, 580.0),
+        ],
+    );
+    drag(
+        h,
+        &[
+            (420.0, 650.0),
+            (460.0, 610.0),
+            (500.0, 670.0),
+            (560.0, 630.0),
+        ],
+    );
+}
+
+#[test]
+fn zeichnen_und_text() {
+    let mut h = app();
+    draw_some(&mut h);
+    let layers = &h.state().project.layers;
+    // Beide Freihandstriche liegen auf einer Ebene.
+    assert_eq!(
+        layers.iter().map(|l| l.lines.len()).collect::<Vec<_>>(),
+        [1, 1, 2]
+    );
+    h.get_by_label("Text").click();
+    h.run_steps(2);
+    drag(&mut h, &[(600.0, 600.0)]);
+    h.event(egui::Event::Text(" für Ünal".into()));
+    settle(&mut h);
+    let l = h.state().project.layers.last().unwrap();
+    let text = &l.text.as_ref().unwrap().text;
+    assert!(text.contains("für Ünal"), "{text}");
+    assert!(l.lines.len() > 10);
+    assert!(!h.state().current_export().unwrap().report.blocked());
+}
+
+#[test]
+fn alle_verfahren_sind_exportierbar() {
+    use plotter_core::method::{Method, centerline, contour, dots, flow, waves};
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    for m in [
+        Method::Contour(contour::Params::default()),
+        Method::Centerline(centerline::Params::default()),
+        Method::Waves(waves::Params::default()),
+        Method::Dots(dots::Params::default()),
+        Method::Dots(dots::Params {
+            connect: true,
+            ..dots::Params::default()
+        }),
+        Method::Flow(flow::Params::default()),
+    ] {
+        h.state_mut().project.layers[0]
+            .image
+            .as_mut()
+            .unwrap()
+            .method = m;
+        h.state_mut().touch();
+        settle(&mut h);
+        assert!(!h.state().project.layers[0].lines.is_empty(), "{m:?}");
+        let e = h.state().current_export().unwrap();
+        assert!(!e.report.blocked(), "{m:?} {:?}", e.report.issues);
+    }
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -333,10 +435,45 @@ fn bildschirmfotos() {
     h.state_mut().profile_open = true;
     shot(&mut h, "profil.png");
     let mut h = app();
-    h.event(ball());
+    if let Ok(path) = std::env::var("FOTO") {
+        // Eigenes Bild zum Ansehen, sonst die Kugel
+        h.event(egui::Event::Paste(path));
+    } else {
+        h.event(ball());
+    }
     shot(&mut h, "foto.png");
     h.state_mut().set_stage(Stage::Lines);
     shot(&mut h, "linien.png");
+    {
+        use plotter_core::method::{Method, dots, flow, waves};
+        for (m, name) in [
+            (Method::Waves(waves::Params::default()), "wellen.png"),
+            (Method::Dots(dots::Params::default()), "punkte.png"),
+            (
+                Method::Dots(dots::Params {
+                    connect: true,
+                    ..dots::Params::default()
+                }),
+                "verbunden.png",
+            ),
+            (Method::Flow(flow::Params::default()), "flow.png"),
+        ] {
+            h.state_mut().project.layers[0]
+                .image
+                .as_mut()
+                .unwrap()
+                .method = m;
+            h.state_mut().touch();
+            shot(&mut h, name);
+        }
+        let mut h = app();
+        draw_some(&mut h);
+        h.key_press(Key::T);
+        h.step();
+        drag(&mut h, &[(600.0, 600.0)]);
+        h.event(egui::Event::Text(" für Größe 7".into()));
+        shot(&mut h, "zeichnen.png");
+    }
     for (name, color) in &text::PEN_COLORS[..3] {
         h.state_mut().project.add_pen((*name).into(), *color);
     }

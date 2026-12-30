@@ -1,5 +1,6 @@
 //! Das Dokument: Papier, Stifte, Ebenen.
 
+use crate::font::Text;
 use crate::geom::{Placement, Point, Polyline, Rect, bounds, pt};
 use crate::method::{Cancelled, Control, Field, Method, run};
 use crate::optimize;
@@ -82,6 +83,12 @@ pub struct Layer {
     /// Bild, aus dem die Linien entstehen
     #[serde(default)]
     pub image: Option<ImageSource>,
+    /// Text, aus dem die Linien entstehen
+    #[serde(default)]
+    pub text: Option<Text>,
+    /// Freihandebene, die weitere Striche aufnimmt
+    #[serde(default)]
+    pub sketch: bool,
 }
 
 /// Ein Bild samt Bearbeitung und Verfahren. Daraus werden die Linien berechnet.
@@ -170,16 +177,64 @@ impl Layer {
     pub fn from_image(id: u32, name: String, pen: u32, picture: Picture, target: Rect) -> Self {
         let (w, h) = (picture.width as f64, picture.height as f64);
         let mm_per_px = (target.width() / w).min(target.height() / h);
+        let mut adjust = Adjust::default();
+        adjust.auto_tones(&picture);
         let mut layer = Self::from_lines(id, name, pen, Vec::new());
         layer.placement.center = target.center();
         layer.image = Some(ImageSource {
             picture: Arc::new(picture),
-            adjust: Adjust::default(),
+            adjust,
             method: Method::default(),
             mm_per_px,
             split: None,
         });
         layer
+    }
+
+    /// Textebene, deren erste Grundlinie bei `at` beginnt.
+    pub fn from_text(id: u32, pen: u32, text: Text, at: Point) -> Self {
+        let mut lines = text.lines().0;
+        for p in lines.iter_mut().flatten() {
+            *p = *p + at;
+        }
+        let mut layer = Self::from_lines(id, String::new(), pen, lines);
+        layer.text = Some(text);
+        layer.name_by_text();
+        layer
+    }
+
+    fn name_by_text(&mut self) {
+        if let Some(line) = self.text.as_ref().and_then(|t| t.text.lines().next()) {
+            self.name = line.chars().take(30).collect();
+        }
+    }
+
+    /// Nach einer Änderung am Text. Die obere Ecke der Ausrichtung bleibt stehen.
+    pub fn rebuild_text(&mut self) {
+        let Some(text) = &self.text else {
+            return;
+        };
+        let fresh = Self::from_lines(self.id, String::new(), self.pen, text.lines().0);
+        let side = |b: Rect| match text.align {
+            0 => pt(b.min.x, b.max.y),
+            1 => pt(b.center().x, b.max.y),
+            _ => b.max,
+        };
+        let before = self.placed_bounds().map(side);
+        self.lines = fresh.lines;
+        if let (Some(a), Some(b)) = (before, self.placed_bounds().map(side)) {
+            self.placement.center = self.placement.center + (a - b);
+        }
+        self.name_by_text();
+    }
+
+    /// Nimmt weitere Striche in Bettkoordinaten auf.
+    pub fn append(&mut self, lines: Vec<Polyline>) {
+        let mut all = self.placed();
+        all.extend(lines);
+        let fresh = Self::from_lines(self.id, String::new(), self.pen, all);
+        self.lines = fresh.lines;
+        self.placement = fresh.placement;
     }
 
     /// Übernimmt die Skalierung eines Bildes in dessen Maßstab. Liefert, ob sich etwas änderte.
@@ -279,6 +334,8 @@ impl Layer {
             },
             lines: Arc::new(lines),
             image: None,
+            text: None,
+            sketch: false,
         }
     }
 
@@ -351,6 +408,8 @@ impl Layer {
         content
             && self.placement == o.placement
             && self.name == o.name
+            && self.text == o.text
+            && self.sketch == o.sketch
             && (self.id, self.pen, self.visible, self.locked) == (o.id, o.pen, o.visible, o.locked)
     }
 }
@@ -472,6 +531,8 @@ impl Project {
             l.pen = pen.id;
             l.lines = Arc::default();
             if let Some(image) = &mut l.image {
+                // Schwarzpunkt und Gamma galten der Helligkeit, nicht der Farbdeckung.
+                (image.adjust.black, image.adjust.gamma) = (0.0, 1.0);
                 image.split = Some(Split {
                     own: k,
                     palette: palette.clone(),
@@ -583,6 +644,31 @@ mod tests {
         let b = l.placed_bounds().unwrap();
         // X an der Blattkante, Y auf dem Raster
         assert!((b.min.x - 12.0).abs() < 1e-9 && (b.min.y - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn text_und_skizze() {
+        let text = Text {
+            text: "Hallo".into(),
+            ..Text::default()
+        };
+        let mut l = Layer::from_text(1, 1, text, pt(50.0, 60.0));
+        let before = l.placed_bounds().unwrap();
+        assert!((before.min.y - 60.0).abs() < 0.5);
+        if let Some(t) = &mut l.text {
+            t.text = "Hallo Welt".into();
+        }
+        l.rebuild_text();
+        let after = l.placed_bounds().unwrap();
+        assert!((after.min.x - before.min.x).abs() < 1e-9 && after.width() > before.width());
+        assert_eq!(l.name, "Hallo Welt");
+
+        let mut s = Layer::from_lines(1, "s".into(), 1, vec![vec![pt(0.0, 0.0), pt(9.0, 0.0)]]);
+        s.placement.rotation = 90.0;
+        let first = s.placed();
+        s.append(vec![vec![pt(50.0, 50.0), pt(60.0, 50.0)]]);
+        assert!(s.placed()[0][1].dist(first[0][1]) < 1e-9);
+        assert_eq!(s.placed()[1][0], pt(50.0, 50.0));
     }
 
     #[test]

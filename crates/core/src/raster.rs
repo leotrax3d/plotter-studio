@@ -154,6 +154,54 @@ impl Default for Adjust {
     }
 }
 
+impl Adjust {
+    /// Passt die Tonwerte so an, dass der Hintergrund frei bleibt und das Motiv, ob dunkel
+    /// oder hell, seine Form zeigt. Zuschnitt und Drehung bleiben.
+    pub fn auto_tones(&mut self, p: &Picture) {
+        *self = Self {
+            crop: self.crop,
+            turns: self.turns,
+            flip_h: self.flip_h,
+            flip_v: self.flip_v,
+            ..Self::default()
+        };
+        let neutral = Self {
+            background: 1.0,
+            ..*self
+        };
+        let g = process(p, &neutral, None).gray;
+        let part = |v: &[f32], share: f32| v[((v.len() - 1) as f32 * share) as usize];
+        let sorted = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v
+        };
+        let margin = (g.width.min(g.height) / 40).max(1);
+        let border = (0..g.data.len()).filter(|i| {
+            let (x, y) = (i % g.width, i / g.width);
+            x.min(y).min(g.width - 1 - x).min(g.height - 1 - y) < margin
+        });
+        let border = sorted(border.map(|i| g.data[i]).collect());
+        // Ein heller, gleichmäßiger Rand ist Papier oder Studiohintergrund.
+        let plain = part(&border, 0.5) > 0.6 && part(&border, 0.9) - part(&border, 0.1) < 0.25;
+        let all = sorted(g.data.clone());
+        self.white = if plain {
+            part(&border, 0.03) - 0.04
+        } else {
+            part(&all, 0.99)
+        }
+        .clamp(0.05, 1.0);
+        let subject: Vec<f32> = all.into_iter().filter(|&v| v < self.white).collect();
+        if subject.is_empty() {
+            return;
+        }
+        self.black = part(&subject, 0.01).min(self.white - 0.05).max(0.0);
+        let range = self.white - self.black;
+        let middle = ((part(&subject, 0.5) - self.black) / range).clamp(0.01, 0.99);
+        // Das halbe Motiv soll heller als dieser Wert werden.
+        self.gamma = (middle.ln() / 0.36f32.ln()).clamp(0.4, 4.0);
+    }
+}
+
 /// Bearbeitetes Graustufenbild. 0 = schwarz, 1 = weiß.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gray {
@@ -196,10 +244,11 @@ impl Gray {
     }
 
     /// Drei Durchläufe eines Kastenfilters, fast eine Glockenkurve.
-    fn blur(&mut self, radius: f32) {
+    /// Liefert die Streuung (Sigma) in Bildpunkten.
+    pub(crate) fn blur(&mut self, radius: f32) -> f32 {
         let r = (radius * 0.6).round().max(0.0) as usize;
         if r == 0 {
-            return;
+            return 0.0;
         }
         for _ in 0..3 {
             let (w, h) = (self.width, self.height);
@@ -217,6 +266,8 @@ impl Gray {
                 }
             }
         }
+        let side = (2 * r + 1) as f32;
+        ((side * side - 1.0) / 4.0).sqrt()
     }
 
     /// Schwelle, die dunkle und helle Punkte am besten trennt.
@@ -409,6 +460,35 @@ mod tests {
         );
         let v = values(Adjust { gamma: 2.0, ..a }).1;
         assert!(v[2] > 80 && v[0] == 0);
+    }
+
+    #[test]
+    fn dunkles_motiv_vor_hellgrau() {
+        // Hintergrund 230 bis 238, Motiv 5 bis 60
+        let p = Picture {
+            width: 100,
+            height: 100,
+            rgb: (0..10_000)
+                .map(|i| {
+                    let (x, y) = (i % 100, i / 100);
+                    let inside = (30..70).contains(&x) && (30..70).contains(&y);
+                    [if inside {
+                        5 + (x - 30) * 55 / 40
+                    } else {
+                        230 + x / 12
+                    } as u8; 3]
+                })
+                .collect(),
+        };
+        let mut a = Adjust {
+            flip_v: true,
+            ..Adjust::default()
+        };
+        a.auto_tones(&p);
+        assert!(a.flip_v);
+        let g = process(&p, &a, None).gray;
+        assert!(g.at(5, 5) == 1.0 && g.at(95, 50) == 1.0);
+        assert!(g.at(32, 50) < 0.25 && g.at(68, 50) > 0.5, "{a:?}");
     }
 
     #[test]

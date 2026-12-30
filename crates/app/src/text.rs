@@ -1,7 +1,9 @@
 //! Alle Texte der Oberfläche an einer Stelle.
 
-use crate::app::Stage;
+use crate::app::{Stage, Tool};
+use eframe::egui::Key;
 use plotter_core::calib::Step;
+use plotter_core::font::Font;
 use plotter_core::gcode::check::IssueKind;
 use plotter_core::raster::ImageError;
 use plotter_core::store::LoadError;
@@ -106,7 +108,50 @@ pub const FORMATS: [(usize, &str); 4] = [(0, "A4"), (1, "A5"), (2, "A6"), (3, "E
 pub const ORIENTATION: [(bool, &str); 2] = [(true, "Quer"), (false, "Hoch")];
 
 pub const METHOD: &str = "Verfahren";
-pub const METHODS: [(i32, &str); 2] = [(0, "Konturen"), (1, "Schraffur")];
+pub const METHODS: [&[(usize, &str)]; 3] = [
+    &[(0, "Zeichnung"), (1, "Konturen"), (2, "Mittellinie")],
+    &[(3, "Schraffur"), (4, "Wellen"), (5, "Punkte")],
+    &[(6, "Flowfield")],
+];
+pub const OUTLINE: &str = "Umrisse";
+pub const SENSITIVITY: &str = "Empfindlichkeit";
+pub const FINENESS: &str = "Glättung";
+pub const SHADING: &str = "Schattierung";
+pub const LIGHT: &str = "Lichter ab";
+pub const ACROSS: &str = "Quer zur Form";
+pub const CROSS_SHADOW: &str = "Schatten über Kreuz";
+pub const AUTO_TONES: &str = "Automatisch";
+pub const WAVELENGTH: &str = "Wellenlänge";
+pub const AMPLITUDE: &str = "Ausschlag";
+pub const SKIP_WHITE: &str = "In Weiß absetzen";
+pub const DOT_COUNT: &str = "Anzahl";
+pub const ROUNDS: &str = "Durchläufe";
+pub const DOT_SIZE: &str = "Durchmesser";
+pub const CONNECT: &str = "Zu einer Linie verbinden";
+pub const SEED: &str = "Startwert";
+pub const VORTEX: &str = "Wirbelgröße";
+pub const TWIST: &str = "Drall";
+pub const MAX_LENGTH: &str = "Höchstlänge";
+
+pub const TOOLS: [(Tool, &str, Key); 6] = [
+    (Tool::Select, "Auswählen", Key::V),
+    (Tool::Freehand, "Freihand", Key::B),
+    (Tool::Line, "Linie", Key::L),
+    (Tool::Rectangle, "Rechteck", Key::R),
+    (Tool::Ellipse, "Ellipse", Key::E),
+    (Tool::Text, "Text", Key::T),
+];
+pub const TEXT: &str = "Text";
+pub const NEW_TEXT: &str = "Text";
+pub const FONT: &str = "Schrift";
+pub const FONTS: [(Font, &str); 3] = [
+    (Font::Sans, "Serifenlos"),
+    (Font::Serif, "Serifen"),
+    (Font::Script, "Schreibschrift"),
+];
+pub const CAP_HEIGHT: &str = "Schrifthöhe";
+pub const LINE_HEIGHT: &str = "Zeilenabstand";
+pub const TEXT_ALIGN: [(u8, &str); 3] = [(0, "Links"), (1, "Mitte"), (2, "Rechts")];
 pub const LEVELS: &str = "Stufen";
 pub const SIMPLIFY: &str = "Vereinfachen";
 pub const MIN_LENGTH: &str = "Mindestlänge";
@@ -295,6 +340,11 @@ pub fn unsaved(name: &str) -> String {
 
 pub fn title(name: &str, dirty: bool) -> String {
     format!("{}{name} – {APP}", if dirty { "• " } else { "" })
+}
+
+pub fn missing_glyphs(chars: &[char]) -> String {
+    let list: Vec<String> = chars.iter().map(char::to_string).collect();
+    format!("Fehlt in dieser Schrift: {}", list.join(" "))
 }
 
 pub fn dimensions(w: f64, h: f64) -> String {

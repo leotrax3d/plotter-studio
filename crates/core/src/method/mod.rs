@@ -1,7 +1,12 @@
 //! Verfahren, die aus einem Graustufenbild Linien machen.
 
+pub mod centerline;
 pub mod contour;
+pub mod dots;
+pub mod flow;
 pub mod hatch;
+pub mod sketch;
+pub mod waves;
 
 use crate::geom::{Point, Polyline, length, pt};
 use crate::raster::Gray;
@@ -11,13 +16,35 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Method {
+    Sketch(sketch::Params),
     Contour(contour::Params),
     Hatch(hatch::Params),
+    Centerline(centerline::Params),
+    Waves(waves::Params),
+    Dots(dots::Params),
+    Flow(flow::Params),
 }
 
 impl Default for Method {
     fn default() -> Self {
-        Self::Hatch(hatch::Params::default())
+        Self::Sketch(sketch::Params::default())
+    }
+}
+
+/// Wiederholbarer Zufall (SplitMix64). Gleicher Startwert, gleiche Zeichnung.
+pub(crate) struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u32) -> Self {
+        Self(u64::from(seed))
+    }
+    /// 0 bis unter 1
+    pub fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 
@@ -81,8 +108,13 @@ impl Field<'_> {
 pub fn run(method: &Method, field: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
     ctl.check()?;
     match method {
+        Method::Sketch(p) => sketch::run(p, field, ctl),
         Method::Contour(p) => contour::run(p, field, ctl),
         Method::Hatch(p) => hatch::run(p, field, ctl),
+        Method::Centerline(p) => centerline::run(p, field, ctl),
+        Method::Waves(p) => waves::run(p, field, ctl),
+        Method::Dots(p) => dots::run(p, field, ctl),
+        Method::Flow(p) => flow::run(p, field, ctl),
     }
 }
 

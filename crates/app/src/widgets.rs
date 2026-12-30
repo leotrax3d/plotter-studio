@@ -1,5 +1,6 @@
 //! Bausteine der Eigenschaftsleisten.
 
+use crate::app::Tool;
 use crate::theme;
 use eframe::egui::{
     self, Align2, Color32, DragValue, FontId, Pos2, Rect, Response, Sense, Shape, Slider, Stroke,
@@ -81,6 +82,11 @@ pub const MM: Unit = Unit {
 pub const FINE: Unit = Unit {
     suffix: " mm",
     speed: 0.01,
+    decimals: 2,
+};
+pub const TIMES: Unit = Unit {
+    suffix: "",
+    speed: 0.02,
     decimals: 2,
 };
 pub const DEG: Unit = Unit {
@@ -204,6 +210,7 @@ pub enum Icon {
     Up,
     Down,
     Plus,
+    Tool(Tool),
     Play,
     Pause,
     /// Senkrecht? und Lage 0, 1, 2
@@ -222,6 +229,61 @@ pub fn icon(ui: &mut Ui, icon: Icon, name: &str) -> Response {
     };
     draw_icon(ui.painter(), rect.center(), icon, Stroke::new(1.3, color));
     r.on_hover_text(name)
+}
+
+/// Werkzeugknopf mit Auswahlzustand
+pub fn tool(ui: &mut Ui, kind: Tool, name: &str, key: &str, on: bool) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    let fill = match (on, r.hovered()) {
+        (true, _) => ui.visuals().selection.bg_fill,
+        (_, true) => ui.visuals().widgets.hovered.weak_bg_fill,
+        _ => Color32::TRANSPARENT,
+    };
+    ui.painter().rect_filled(rect, 3.0, fill);
+    let color = if on { Color32::WHITE } else { theme::TEXT };
+    let stroke = Stroke::new(1.4, color);
+    draw_icon(ui.painter(), rect.center(), Icon::Tool(kind), stroke);
+    r.on_hover_text(format!("{name}  {key}"))
+}
+
+fn draw_tool(p: &egui::Painter, c: Pos2, tool: Tool, s: Stroke) {
+    let line = |points: &[(f32, f32)]| {
+        let points = points.iter().map(|&(x, y)| c + vec2(x, y));
+        p.line(points.collect(), s);
+    };
+    match tool {
+        Tool::Select => line(&[
+            (-4.0, -7.0),
+            (-4.0, 5.0),
+            (-1.0, 2.3),
+            (1.2, 6.8),
+            (3.0, 6.0),
+            (0.9, 1.6),
+            (4.8, 1.4),
+            (-4.0, -7.0),
+        ]),
+        Tool::Freehand => {
+            let wave = |i: i32| {
+                let t = i as f32 / 16.0;
+                (-7.0 + 14.0 * t, 5.0 * (t * 9.0).sin() * (0.4 + 0.6 * t))
+            };
+            line(&(0..=16).map(wave).collect::<Vec<_>>());
+        }
+        Tool::Line => line(&[(-6.0, 6.0), (6.0, -6.0)]),
+        Tool::Rectangle => {
+            let r = Rect::from_center_size(c, vec2(13.0, 10.0));
+            p.rect_stroke(r, 0.0, s, StrokeKind::Middle);
+        }
+        Tool::Ellipse => {
+            p.add(egui::epaint::EllipseShape::stroke(c, vec2(7.0, 5.0), s));
+        }
+        Tool::Text => {
+            line(&[(-5.0, -4.0), (-5.0, -6.0), (5.0, -6.0), (5.0, -4.0)]);
+            line(&[(0.0, -6.0), (0.0, 6.0)]);
+            line(&[(-2.0, 6.0), (2.0, 6.0)]);
+        }
+    }
 }
 
 fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, s: Stroke) {
@@ -271,6 +333,7 @@ fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, s: Stroke) {
             let tip = [vec2(-3.5, -1.0), vec2(0.0, -4.5), vec2(3.5, -1.0)];
             p.line(tip.map(|v| c + vec2(v.x, v.y * k)).to_vec(), s);
         }
+        Icon::Tool(tool) => draw_tool(p, c, tool, s),
         Icon::Play => {
             let tip = [vec2(-3.5, -5.0), vec2(5.0, 0.0), vec2(-3.5, 5.0)];
             let points = tip.map(|v| c + v).to_vec();

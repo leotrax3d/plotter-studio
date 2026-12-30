@@ -10,8 +10,9 @@ use eframe::egui::{
     self, ColorImage, Key, KeyboardShortcut, Modifiers, TextureHandle, TextureOptions,
 };
 use plotter_core::doc::{Generated, ImageSource, Layer, Project};
+use plotter_core::font::Text;
 use plotter_core::gcode::{self, Export};
-use plotter_core::geom::{Polyline, Rect, bounds, pt};
+use plotter_core::geom::{Point, Polyline, Rect, bounds, pt};
 use plotter_core::method::Control;
 use plotter_core::profile::Profile;
 use plotter_core::raster::Picture;
@@ -38,6 +39,18 @@ impl Stage {
     pub(crate) fn edits(self) -> bool {
         matches!(self, Self::Image | Self::Lines | Self::Pens)
     }
+}
+
+/// Werkzeug auf der Zeichenfläche
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    Select,
+    Freehand,
+    Line,
+    Rectangle,
+    Ellipse,
+    Text,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +96,11 @@ pub struct Studio {
     pub(crate) revision: u64,
     pub(crate) session: Session,
     pub selected_pen: Option<u32>,
+    pub tool: Tool,
+    /// Punkte der Form, die gerade gezogen wird
+    pub(crate) draft: Vec<Point>,
+    /// Textfeld beim nächsten Bild zum Tippen öffnen
+    pub(crate) focus_text: bool,
     /// An Blattkanten einrasten
     pub snap: bool,
     /// Rasterweite in mm, 0 schaltet es aus
@@ -120,6 +138,9 @@ impl Default for Studio {
             revision: 1,
             session: Session::default(),
             selected_pen: None,
+            tool: Tool::Select,
+            draft: Vec::new(),
+            focus_text: false,
             snap: true,
             grid: 0.0,
             renaming: None,
@@ -386,6 +407,41 @@ impl Studio {
             self.selected = Some(id);
             self.touch();
         }
+    }
+
+    /// Stift für neue Formen: der im Schritt „Stifte“ gewählte, sonst der dunkelste.
+    pub(crate) fn drawing_pen(&self) -> u32 {
+        let known = |id: &u32| self.project.pens.iter().any(|p| p.id == *id);
+        let chosen = self.selected_pen.filter(known);
+        chosen.unwrap_or_else(|| self.project.nearest_pen([0; 3]))
+    }
+
+    pub(crate) fn add_shape(&mut self, name: &str, lines: Vec<Polyline>, sketch: bool) {
+        if sketch && let Some(l) = self.selected_layer().filter(|l| l.sketch && !l.locked) {
+            l.append(lines);
+        } else {
+            let id = self.project.next_layer_id();
+            let mut layer = Layer::from_lines(id, name.into(), self.drawing_pen(), lines);
+            layer.sketch = sketch;
+            self.project.layers.push(layer);
+            self.selected = Some(id);
+        }
+        self.touch();
+    }
+
+    pub(crate) fn add_text(&mut self, at: Point) {
+        let id = self.project.next_layer_id();
+        let text = Text {
+            text: text::NEW_TEXT.into(),
+            ..Text::default()
+        };
+        let layer = Layer::from_text(id, self.drawing_pen(), text, at);
+        self.project.layers.push(layer);
+        self.selected = Some(id);
+        self.tool = Tool::Select;
+        self.set_stage(Stage::Image);
+        self.focus_text = true;
+        self.touch();
     }
 
     fn add_picture(&mut self, name: &str, picture: Picture) {
@@ -667,7 +723,18 @@ impl Studio {
             self.view.fit();
         }
         if hit(Modifiers::NONE, Key::Escape) {
-            self.selected = None;
+            if self.tool == Tool::Select {
+                self.selected = None;
+            }
+            self.tool = Tool::Select;
+            self.draft.clear();
+        }
+        if self.stage.edits() {
+            for (tool, _, key) in text::TOOLS {
+                if hit(Modifiers::NONE, key) {
+                    self.tool = tool;
+                }
+            }
         }
         if (hit(Modifiers::NONE, Key::Delete) || hit(Modifiers::NONE, Key::Backspace))
             && self.stage.edits()
@@ -687,6 +754,7 @@ impl Studio {
         player::show(self, ui);
         panels::left(self, ui);
         panels::right(self, ui);
+        panels::tools(self, ui);
         canvas::show(self, ui);
         panels::profile_window(self, &ctx);
         self.update_lines(&ctx);

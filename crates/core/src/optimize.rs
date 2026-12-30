@@ -61,10 +61,21 @@ pub fn optimize(
         lines.retain(|l| length(l) >= s.min_length);
     }
     if s.order {
-        lines = nearest_neighbour(lines, home, ctl)?;
-        two_opt(&mut lines, home, limit, ctl)?;
+        lines = order(lines, home, limit, ctl)?;
         rotate_loops(&mut lines, home);
     }
+    Ok(lines)
+}
+
+/// Reihenfolge und Richtung für kurze Leerwege
+pub(crate) fn order(
+    lines: Vec<Polyline>,
+    home: Point,
+    limit: Duration,
+    ctl: &Control,
+) -> Result<Vec<Polyline>, Cancelled> {
+    let mut lines = nearest_neighbour(lines, home, ctl)?;
+    two_opt(&mut lines, home, limit, ctl)?;
     Ok(lines)
 }
 
@@ -139,7 +150,7 @@ fn dedup(lines: Vec<Polyline>) -> Vec<Polyline> {
 }
 
 /// Linienenden im Raster. Ende `2i` ist der Anfang von Linie `i`, `2i + 1` ihr Schluss.
-struct Ends {
+pub(crate) struct Ends {
     points: Vec<Point>,
     cells: Vec<Vec<u32>>,
     min: Point,
@@ -150,13 +161,14 @@ struct Ends {
 
 impl Ends {
     fn new(lines: &[Polyline]) -> Self {
-        let points: Vec<Point> = lines
-            .iter()
-            .flat_map(|l| {
-                let a = l.first().copied().unwrap_or_default();
-                [a, l.last().copied().unwrap_or(a)]
-            })
-            .collect();
+        let ends = lines.iter().flat_map(|l| {
+            let a = l.first().copied().unwrap_or_default();
+            [a, l.last().copied().unwrap_or(a)]
+        });
+        Self::from_points(ends.collect())
+    }
+
+    pub fn from_points(points: Vec<Point>) -> Self {
         let b = Rect::around(points.iter().copied()).unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
         let (w, h) = (b.width().max(0.1), b.height().max(0.1));
         // Im Mittel etwa zwei Enden je Zelle, höchstens so viele Zellen wie Enden
@@ -194,7 +206,7 @@ impl Ends {
         }
     }
 
-    fn nearest(&self, p: Point, reach: f64) -> Option<usize> {
+    pub fn nearest(&self, p: Point, reach: f64) -> Option<usize> {
         let (cx, cy) = self.cell(p);
         // Liegt `p` außerhalb des Rasters, sind alle Zellen um mindestens so viel weiter weg.
         let mut best: Option<(f64, usize)> = None;

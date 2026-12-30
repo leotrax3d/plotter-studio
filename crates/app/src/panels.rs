@@ -3,14 +3,14 @@
 use crate::app::{Stage, Studio};
 use crate::session::Next;
 use crate::widgets::{
-    DEG, FINE, Icon, MM, MM_S, MM_S2, check, icon, pair, row, section, segments, slider, swatch,
-    value, wide_button,
+    DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
+    swatch, tool, value, wide_button,
 };
 use crate::{calibrate, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
 use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
-use plotter_core::method::{Method, contour, hatch};
+use plotter_core::method::{Method, centerline, contour, dots, flow, hatch, sketch, waves};
 use plotter_core::profile::Profile;
 use plotter_core::raster::{Adjust, Threshold};
 
@@ -280,6 +280,65 @@ fn layer_tools(app: &mut Studio, ui: &mut Ui) {
     });
 }
 
+/// Schmale Werkzeugleiste links neben der Zeichenfläche
+pub fn tools(app: &mut Studio, ui: &mut Ui) {
+    if !app.stage.edits() {
+        return;
+    }
+    let frame = bar(3).inner_margin(egui::Margin::symmetric(3, 5));
+    let panel = Panel::left("tools").exact_size(34.0).resizable(false);
+    panel.frame(frame).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (kind, name, key) in text::TOOLS {
+            if tool(ui, kind, name, key.name(), app.tool == kind).clicked() {
+                app.tool = kind;
+            }
+        }
+    });
+}
+
+fn text_settings(app: &mut Studio, ui: &mut Ui) {
+    let focus = std::mem::take(&mut app.focus_text);
+    let Some(l) = app.selected_layer() else {
+        return;
+    };
+    let Some(t) = &mut l.text else {
+        return;
+    };
+    let before = t.clone();
+    section(ui, text::TEXT, |ui| {
+        let edit = egui::TextEdit::multiline(&mut t.text)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY);
+        let r = ui.name_inputs(text::TEXT, |ui| ui.add(edit));
+        if focus {
+            r.request_focus();
+        }
+        row(ui, text::FONT, |ui| {
+            let current = text::FONTS.iter().find(|f| f.0 == t.font);
+            egui::ComboBox::from_id_salt("font")
+                .width(ui.available_width())
+                .selected_text(current.map_or("", |f| f.1))
+                .show_ui(ui, |ui| {
+                    for (font, name) in text::FONTS {
+                        ui.selectable_value(&mut t.font, font, name);
+                    }
+                });
+        });
+        value(ui, text::CAP_HEIGHT, &mut t.size, 1.0..=200.0, &MM);
+        value(ui, text::LINE_HEIGHT, &mut t.line_height, 0.5..=5.0, &TIMES);
+        segments(ui, &mut t.align, &text::TEXT_ALIGN);
+        let missing = t.lines().1;
+        if !missing.is_empty() {
+            ui.label(RichText::new(text::missing_glyphs(&missing)).color(theme::WARN));
+        }
+    });
+    if *t != before {
+        l.rebuild_text();
+        app.touch();
+    }
+}
+
 pub fn right(app: &mut Studio, ui: &mut Ui) {
     let panel = Panel::right("right")
         .default_size(290.0)
@@ -292,6 +351,7 @@ pub fn right(app: &mut Studio, ui: &mut Ui) {
                 Stage::Image => {
                     let free = app.selected_layer().is_none_or(|l| !l.locked);
                     ui.add_enabled_ui(free, |ui| {
+                        text_settings(app, ui);
                         transform(app, ui);
                         adjust(app, ui);
                     });
@@ -371,6 +431,7 @@ fn adjust(app: &mut Studio, ui: &mut Ui) {
     let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) else {
         return;
     };
+    let picture = image.picture.clone();
     let a = &mut image.adjust;
     let before = *a;
     section(ui, text::GEOMETRY, |ui| {
@@ -405,6 +466,9 @@ fn adjust(app: &mut Studio, ui: &mut Ui) {
         slider(ui, text::WHITE, &mut a.white, 0.01..=1.0, 2, "");
         slider(ui, text::BACKGROUND, &mut a.background, 0.5..=1.0, 2, "");
         check(ui, &mut a.invert, text::INVERT);
+        if wide_button(ui, text::AUTO_TONES, false, true).clicked() {
+            a.auto_tones(&picture);
+        }
     });
     section(ui, text::DETAIL, |ui| {
         slider(ui, text::BLUR, &mut a.blur, 0.0..=30.0, 1, " px");
@@ -495,16 +559,49 @@ fn method(app: &mut Studio, ui: &mut Ui) {
         let before = image.method;
         section(ui, text::METHOD, |ui| {
             let mut kind = match image.method {
-                Method::Contour(_) => 0,
-                Method::Hatch(_) => 1,
+                Method::Sketch(_) => 0,
+                Method::Contour(_) => 1,
+                Method::Centerline(_) => 2,
+                Method::Hatch(_) => 3,
+                Method::Waves(_) => 4,
+                Method::Dots(_) => 5,
+                Method::Flow(_) => 6,
             };
-            if segments(ui, &mut kind, &text::METHODS) {
+            let mut other = false;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for line in text::METHODS {
+                    other |= segments(ui, &mut kind, line);
+                }
+            });
+            if other {
                 image.method = match kind {
-                    0 => Method::Contour(contour::Params::default()),
-                    _ => Method::Hatch(hatch::Params::default()),
+                    0 => Method::Sketch(sketch::Params::default()),
+                    1 => Method::Contour(contour::Params::default()),
+                    2 => Method::Centerline(centerline::Params::default()),
+                    3 => Method::Hatch(hatch::Params::default()),
+                    4 => Method::Waves(waves::Params::default()),
+                    5 => Method::Dots(dots::Params::default()),
+                    _ => Method::Flow(flow::Params::default()),
                 };
             }
             match &mut image.method {
+                Method::Sketch(p) => {
+                    check(ui, &mut p.outline, text::OUTLINE);
+                    if p.outline {
+                        slider(ui, text::SENSITIVITY, &mut p.sensitivity, 0.0..=1.0, 2, "");
+                    }
+                    slider(ui, text::FINENESS, &mut p.detail, 0.1..=4.0, 2, " mm");
+                    check(ui, &mut p.shading, text::SHADING);
+                    if p.shading {
+                        slider(ui, text::SPACING, &mut p.spacing, 0.3..=5.0, 2, " mm");
+                        slider(ui, text::LIGHT, &mut p.light, 0.1..=1.0, 2, "");
+                        value(ui, text::MAX_LENGTH, &mut p.max_length, 2.0..=500.0, &MM);
+                        check(ui, &mut p.cross, text::CROSS_SHADOW);
+                        check(ui, &mut p.across, text::ACROSS);
+                    }
+                    value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
+                }
                 Method::Contour(p) => {
                     slider(ui, text::LEVELS, &mut p.levels, 1..=16, 0, "");
                     value(ui, text::SIMPLIFY, &mut p.simplify, 0.01..=2.0, &FINE);
@@ -516,6 +613,49 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     slider(ui, text::LAYERS_TONE, &mut p.levels, 1..=8, 0, "");
                     value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
                     check(ui, &mut p.cross, text::CROSS);
+                }
+                Method::Centerline(p) => {
+                    slider(
+                        ui,
+                        text::THRESHOLD_VALUE,
+                        &mut p.threshold,
+                        0.0..=1.0,
+                        2,
+                        "",
+                    );
+                    value(ui, text::SIMPLIFY, &mut p.simplify, 0.01..=2.0, &FINE);
+                    value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
+                }
+                Method::Waves(p) => {
+                    slider(ui, text::SPACING, &mut p.spacing, 0.5..=10.0, 2, " mm");
+                    slider(
+                        ui,
+                        text::WAVELENGTH,
+                        &mut p.wavelength,
+                        0.5..=10.0,
+                        2,
+                        " mm",
+                    );
+                    slider(ui, text::AMPLITUDE, &mut p.amplitude, 0.0..=2.0, 2, "");
+                    slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
+                    check(ui, &mut p.skip_white, text::SKIP_WHITE);
+                }
+                Method::Dots(p) => {
+                    slider(ui, text::DOT_COUNT, &mut p.count, 100..=20_000, 0, "");
+                    slider(ui, text::ROUNDS, &mut p.rounds, 0..=100, 0, "");
+                    if !p.connect {
+                        value(ui, text::DOT_SIZE, &mut p.size, 0.0..=10.0, &FINE);
+                    }
+                    slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
+                    check(ui, &mut p.connect, text::CONNECT);
+                }
+                Method::Flow(p) => {
+                    slider(ui, text::SPACING, &mut p.spacing, 0.3..=5.0, 2, " mm");
+                    slider(ui, text::VORTEX, &mut p.scale, 5.0..=200.0, 0, " mm");
+                    slider(ui, text::TWIST, &mut p.twist, 0.0..=3.0, 2, "");
+                    value(ui, text::MAX_LENGTH, &mut p.max_length, 2.0..=500.0, &MM);
+                    value(ui, text::MIN_LENGTH, &mut p.min_length, 0.0..=50.0, &MM);
+                    slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
                 }
             }
             check(ui, &mut underlay, text::SHOW_IMAGE);

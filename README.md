@@ -2,9 +2,14 @@
 
 Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebauten Prusa Core One.
 
-> In Arbeit. Bisher: SVG und Bilder (PNG, JPEG, WebP, BMP) importieren und bearbeiten,
-> Konturen und Schraffur, Ebenen, mehrere Stifte mit Kassettenwechsel, Projektdateien,
-> Wegoptimierung, Simulation, Prüfung und G-Code-Export, Einmessen und Druckerprofile.
+> In Arbeit. Es fehlen noch fertige Builds für Windows und Linux.
+
+- **Import:** SVG, PNG, JPEG, WebP, BMP
+- **Bild zu Linien:** Zeichnung (Umrisse und Striche entlang der Form), Konturen,
+  Mittellinie, Schraffur, Wellen, Punkte, Flowfield
+- **Zeichnen:** Freihand, Linie, Rechteck, Ellipse, Text mit Einlinien-Schrift
+- **Mehrere Stifte** mit Pause zum Kassettenwechsel, Farbauszug nach Stiften
+- **Wegoptimierung, Simulation** aus dem fertigen G-Code, Prüfung vor jedem Export
 
 ```
 cargo run --release -p plotter-studio
@@ -46,4 +51,5 @@ Geprüft im Quellcode der Prusa-Firmware-Buddy 9.2.0 (`cf37f49`).
   Fensterbibliothek (winit 0.30) keine Ereignisse dafür. Dort den Dateidialog nutzen
   oder die Datei im Dateimanager kopieren und einfügen.
 
-Lizenz: MIT
+Lizenz: MIT. Die Schriften in `crates/core/fonts` sind die Hershey-Schriften von
+Dr. A. V. Hershey, ihre Bedingungen stehen in den Dateien.

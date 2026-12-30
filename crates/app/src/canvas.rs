@@ -1,6 +1,6 @@
 //! Zeichenfläche: Bett, Blatt, Linien, Auswahl mit der Maus.
 
-use crate::app::{Stage, Studio};
+use crate::app::{Stage, Studio, Tool};
 use crate::{text, theme};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Sense, Shape,
@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 use plotter_core::gcode::coords::nozzle_to_pen;
 use plotter_core::geom::{Point, Polyline, Rect, pt};
+use plotter_core::shape;
 
 #[derive(Debug, Clone, Copy)]
 enum Drag {
@@ -390,6 +391,11 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
         Some((px, b.center()))
     });
 
+    if app.tool != Tool::Select {
+        draw(app, ui, r, painter, map);
+        return;
+    }
+
     let near_handle =
         |p: Pos2| handles.is_some_and(|(px, _)| corners(px).iter().any(|c| c.distance(p) < 9.0));
     if let Some(p) = r.hover_pos()
@@ -459,6 +465,108 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
     }
     if r.drag_stopped() {
         app.view.drag = None;
+    }
+}
+
+/// Rückt einen Punkt an Blattkanten, Blattmitte oder aufs Raster.
+fn snap_point(app: &Studio, p: Point, reach: f64) -> Point {
+    let sheet = app.project.paper.rect();
+    let axis = |v: f64, edges: [f64; 3]| {
+        let near = edges
+            .into_iter()
+            .filter(|e| app.snap && (e - v).abs() <= reach);
+        let near = near.min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()));
+        near.unwrap_or(if app.grid > 0.0 {
+            (v / app.grid).round() * app.grid
+        } else {
+            v
+        })
+    };
+    let c = sheet.center();
+    pt(
+        axis(p.x, [sheet.min.x, c.x, sheet.max.x]),
+        axis(p.y, [sheet.min.y, c.y, sheet.max.y]),
+    )
+}
+
+/// Zeichenwerkzeuge: ziehen legt eine Form an, bei Text genügt ein Klick.
+fn draw(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, map: Map) {
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(if app.tool == Tool::Text {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Crosshair
+        });
+    }
+    if ui.input(|i| i.key_down(Key::Space)) {
+        app.draft.clear();
+        return;
+    }
+    let tool = app.tool;
+    let reach = 6.0 / map.zoom;
+    if tool == Tool::Text {
+        if r.clicked()
+            && let Some(p) = r.interact_pointer_pos()
+        {
+            app.add_text(snap_point(app, map.point(p), reach));
+        }
+        return;
+    }
+    let free = tool == Tool::Freehand;
+    if r.drag_started_by(PointerButton::Primary)
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
+    {
+        let p = map.point(p);
+        app.draft = vec![if free { p } else { snap_point(app, p, reach) }];
+    }
+    if r.dragged_by(PointerButton::Primary)
+        && let Some(&start) = app.draft.first()
+        && let Some(p) = r.interact_pointer_pos()
+    {
+        if free {
+            // Alle Zwischenpunkte, nicht nur einer je Bild
+            let moved = ui.input(|i| {
+                let all = i.events.iter().filter_map(|e| match e {
+                    egui::Event::PointerMoved(p) => Some(map.point(*p)),
+                    _ => None,
+                });
+                all.collect::<Vec<_>>()
+            });
+            app.draft.extend(moved);
+        } else {
+            let p = snap_point(app, map.point(p), reach);
+            let p = match (ui.input(|i| i.modifiers.shift), tool) {
+                (false, _) => p,
+                (_, Tool::Line) => shape::straight(start, p),
+                _ => shape::square(start, p),
+            };
+            app.draft = vec![start, p];
+        }
+    }
+    let line = match (tool, app.draft.as_slice()) {
+        (Tool::Rectangle, &[a, b]) => shape::rectangle(a, b),
+        (Tool::Ellipse, &[a, b]) => shape::ellipse(a, b, 0.02),
+        (_, points) => points.to_vec(),
+    };
+    let pen = app.project.pens.iter().find(|p| p.id == app.drawing_pen());
+    if let Some(pen) = pen {
+        polyline(painter, map, &line, pen_stroke(pen.color, pen.width, map));
+    }
+    if r.drag_stopped() {
+        app.draft.clear();
+        let line = if free {
+            plotter_core::method::simplify(&line, 0.05)
+        } else {
+            line
+        };
+        // Ein verrutschter Klick ist keine Form.
+        if plotter_core::geom::length(&line) * map.zoom > 4.0 {
+            let name = text::TOOLS.iter().find(|t| t.0 == tool).map_or("", |t| t.1);
+            app.add_shape(name, vec![line], free);
+            if !free {
+                app.tool = Tool::Select;
+            }
+        }
     }
 }
 
