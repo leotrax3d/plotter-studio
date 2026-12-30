@@ -20,6 +20,14 @@ pub struct Pen {
     pub z_offset: f64,
 }
 
+impl Pen {
+    /// Wahrgenommene Helligkeit, 0 bis 255
+    pub fn lightness(&self) -> f64 {
+        let [r, g, b] = self.color.map(f64::from);
+        0.299 * r + 0.587 * g + 0.114 * b
+    }
+}
+
 impl Default for Pen {
     fn default() -> Self {
         Self {
@@ -69,7 +77,7 @@ pub struct Layer {
     pub pen: u32,
     pub placement: Placement,
     /// Linien um den eigenen Mittelpunkt, vor der Platzierung
-    pub lines: Vec<Polyline>,
+    pub lines: Arc<Vec<Polyline>>,
     /// Bild, aus dem die Linien entstehen
     #[serde(default)]
     pub image: Option<ImageSource>,
@@ -78,23 +86,43 @@ pub struct Layer {
 /// Ein Bild samt Bearbeitung und Verfahren. Daraus werden die Linien berechnet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageSource {
-    #[serde(with = "shared")]
     pub picture: Arc<Picture>,
     pub adjust: Adjust,
     pub method: Method,
     /// Maßstab. Strichabstände bleiben beim Skalieren gleich, deshalb steckt die Größe hier.
     pub mm_per_px: f64,
+    #[serde(default)]
+    pub split: Option<Split>,
 }
 
-mod shared {
-    use super::{Arc, Picture};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// Farbauszug: Jeder Bildpunkt geht an den Stift, mit dem er sich am besten mischen lässt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Split {
+    pub own: usize,
+    pub palette: Vec<[u8; 3]>,
+}
 
-    pub fn serialize<S: Serializer>(p: &Arc<Picture>, s: S) -> Result<S::Ok, S::Error> {
-        p.as_ref().serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Picture>, D::Error> {
-        Picture::deserialize(d).map(Arc::new)
+impl Split {
+    /// Helligkeit für den eigenen Stift. 1 heißt, dass er hier nichts zeichnet.
+    pub fn tone(&self, rgb: [u8; 3]) -> f32 {
+        let ink = |c: [u8; 3]| c.map(|v| 255.0 - f32::from(v));
+        let want = ink(rgb);
+        let mut best = (f32::INFINITY, usize::MAX, 0.0);
+        for (i, pen) in self.palette.iter().enumerate() {
+            let p = ink(*pen);
+            let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let t = (dot(want, p) / dot(p, p).max(1.0)).clamp(0.0, 1.0);
+            let rest = [0, 1, 2].map(|k| want[k] - p[k] * t);
+            let d = dot(rest, rest);
+            if d < best.0 {
+                best = (d, i, t);
+            }
+        }
+        if best.1 == self.own {
+            1.0 - best.2
+        } else {
+            1.0
+        }
     }
 }
 
@@ -114,7 +142,7 @@ impl ImageSource {
 
     pub fn generate(&self, ctl: &Control) -> Result<Generated, Cancelled> {
         ctl.check()?;
-        let p = process(&self.picture, &self.adjust);
+        let p = process(&self.picture, &self.adjust, self.split.as_ref());
         let field = Field {
             gray: &p.gray,
             mm_per_px: self.mm_per_px,
@@ -132,6 +160,7 @@ impl ImageSource {
         !Arc::ptr_eq(&self.picture, &other.picture)
             || (self.adjust, self.method, self.mm_per_px)
                 != (other.adjust, other.method, other.mm_per_px)
+            || self.split != other.split
     }
 }
 
@@ -147,6 +176,7 @@ impl Layer {
             adjust: Adjust::default(),
             method: Method::default(),
             mm_per_px,
+            split: None,
         });
         layer
     }
@@ -162,7 +192,7 @@ impl Layer {
         }
         image.mm_per_px *= k;
         // Bis die neuen Linien da sind, passen die alten so zur Größe.
-        for p in self.lines.iter_mut().flatten() {
+        for p in Arc::make_mut(&mut self.lines).iter_mut().flatten() {
             *p = *p * k;
         }
         self.placement.scale = pt(1.0, 1.0);
@@ -179,6 +209,44 @@ impl Layer {
         if let Some(b) = self.placed_bounds() {
             self.placement.center = self.placement.center + (target.center() - b.center());
         }
+    }
+
+    /// Richtet waagrecht oder senkrecht aus: 0 links/oben, 1 mittig, 2 rechts/unten.
+    pub fn align(&mut self, to: &Rect, vertical: bool, at: usize) {
+        let Some(b) = self.placed_bounds() else {
+            return;
+        };
+        let d = [to.min - b.min, to.center() - b.center(), to.max - b.max];
+        let c = &mut self.placement.center;
+        if vertical {
+            c.y += d[2 - at.min(2)].y;
+        } else {
+            c.x += d[at.min(2)].x;
+        }
+    }
+
+    /// Rückt an Kanten oder Mitte von `edges`, sonst aufs Raster. `reach` ist der Fangabstand.
+    pub fn snap(&mut self, edges: Option<&Rect>, grid: f64, reach: f64) {
+        let Some(b) = self.placed_bounds() else {
+            return;
+        };
+        let axis = |own: [f64; 3], to: Option<[f64; 3]>| {
+            let near = to.and_then(|to| {
+                let pairs = [(0, 0), (1, 1), (2, 2), (0, 2), (2, 0)];
+                let all = pairs.map(|(i, j)| to[j] - own[i]);
+                let best = all.into_iter().min_by(|a, b| a.abs().total_cmp(&b.abs()));
+                best.filter(|d| d.abs() <= reach)
+            });
+            near.unwrap_or(if grid > 0.0 {
+                (own[0] / grid).round() * grid - own[0]
+            } else {
+                0.0
+            })
+        };
+        let x = |r: &Rect| [r.min.x, r.center().x, r.max.x];
+        let y = |r: &Rect| [r.min.y, r.center().y, r.max.y];
+        let d = pt(axis(x(&b), edges.map(x)), axis(y(&b), edges.map(y)));
+        self.placement.center = self.placement.center + d;
     }
 
     /// Umriss um den eigenen Mittelpunkt, vor der Platzierung.
@@ -208,7 +276,7 @@ impl Layer {
                 center,
                 ..Placement::default()
             },
-            lines,
+            lines: Arc::new(lines),
             image: None,
         }
     }
@@ -253,6 +321,8 @@ pub struct Project {
     /// Reihenfolge ist Zeichenreihenfolge
     pub pens: Vec<Pen>,
     pub layers: Vec<Layer>,
+    /// Stifte selbsttätig von hell nach dunkel ordnen
+    pub light_first: bool,
 }
 
 impl Default for Project {
@@ -262,11 +332,154 @@ impl Default for Project {
             paper: Paper::default(),
             pens: vec![Pen::default()],
             layers: Vec::new(),
+            light_first: true,
         }
     }
 }
 
+impl Layer {
+    /// Gleicher Inhalt? Berechnete Linien zählen nicht, sie folgen aus dem Bild.
+    fn same(&self, o: &Self) -> bool {
+        let content = match (&self.image, &o.image) {
+            (Some(a), Some(b)) => !a.differs(b),
+            (None, None) => Arc::ptr_eq(&self.lines, &o.lines),
+            _ => false,
+        };
+        content
+            && self.placement == o.placement
+            && self.name == o.name
+            && (self.id, self.pen, self.visible, self.locked) == (o.id, o.pen, o.visible, o.locked)
+    }
+}
+
 impl Project {
+    /// Gleiche Zeichnung, das Druckerprofil bleibt außen vor.
+    pub fn same_drawing(&self, o: &Self) -> bool {
+        self.paper == o.paper
+            && self.pens == o.pens
+            && self.light_first == o.light_first
+            && self.layers.len() == o.layers.len()
+            && self.layers.iter().zip(&o.layers).all(|(a, b)| a.same(b))
+    }
+
+    pub fn same(&self, o: &Self) -> bool {
+        self.profile == o.profile && self.same_drawing(o)
+    }
+
+    /// Macht Daten aus einer fremden Datei benutzbar.
+    pub fn repair(&mut self) {
+        if self.pens.is_empty() {
+            self.pens.push(Pen::default());
+        }
+        let first = self.pens[0].id;
+        let mut seen = Vec::new();
+        for i in 0..self.layers.len() {
+            if seen.contains(&self.layers[i].id) {
+                self.layers[i].id = self.next_layer_id();
+            }
+            let l = &mut self.layers[i];
+            seen.push(l.id);
+            if !self.pens.iter().any(|p| p.id == l.pen) {
+                l.pen = first;
+            }
+            if let Some(image) = &mut l.image
+                && !(image.mm_per_px.is_finite() && image.mm_per_px > 0.0)
+            {
+                image.mm_per_px = 0.1;
+            }
+        }
+    }
+
+    /// Stift, dessen Farbe am nächsten liegt.
+    pub fn nearest_pen(&self, color: [u8; 3]) -> u32 {
+        let dist = |p: &&Pen| -> i32 {
+            let d = |i: usize| i32::from(p.color[i]) - i32::from(color[i]);
+            (0..3).map(|i| d(i) * d(i)).sum()
+        };
+        self.pens.iter().min_by_key(dist).map_or(1, |p| p.id)
+    }
+
+    pub fn add_pen(&mut self, name: String, color: [u8; 3]) -> u32 {
+        let id = self.pens.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        self.pens.push(Pen {
+            id,
+            name,
+            color,
+            ..Pen::default()
+        });
+        self.sort_pens();
+        id
+    }
+
+    /// Entfernt einen Stift. Seine Ebenen bekommen den ähnlichsten anderen. Einer bleibt immer.
+    pub fn remove_pen(&mut self, id: u32) {
+        let Some(i) = self.pens.iter().position(|p| p.id == id) else {
+            return;
+        };
+        if self.pens.len() < 2 {
+            return;
+        }
+        let color = self.pens.remove(i).color;
+        let other = self.nearest_pen(color);
+        for l in self.layers.iter_mut().filter(|l| l.pen == id) {
+            l.pen = other;
+        }
+    }
+
+    /// Liefert, ob sich die Reihenfolge änderte.
+    pub fn sort_pens(&mut self) -> bool {
+        if !self.light_first
+            || self
+                .pens
+                .is_sorted_by(|a, b| a.lightness() >= b.lightness())
+        {
+            return false;
+        }
+        self.pens
+            .sort_by(|a, b| b.lightness().total_cmp(&a.lightness()));
+        true
+    }
+
+    pub fn duplicate(&mut self, id: u32) -> Option<u32> {
+        let i = self.layers.iter().position(|l| l.id == id)?;
+        let mut copy = self.layers[i].clone();
+        copy.id = self.next_layer_id();
+        copy.locked = false;
+        copy.placement.center = copy.placement.center + pt(5.0, -5.0);
+        let new = copy.id;
+        self.layers.insert(i + 1, copy);
+        Some(new)
+    }
+
+    /// Ersetzt eine Bildebene durch einen Farbauszug je Stift.
+    pub fn split_by_pens(&mut self, id: u32) -> Option<u32> {
+        let i = self.layers.iter().position(|l| l.id == id)?;
+        let base = self.layers[i].clone();
+        let source = base.image.as_ref()?;
+        if source.split.is_some() || self.pens.len() < 2 {
+            return None;
+        }
+        let palette: Vec<_> = self.pens.iter().map(|p| p.color).collect();
+        let first = self.next_layer_id();
+        let parts = self.pens.iter().enumerate().map(|(k, pen)| {
+            let mut l = base.clone();
+            l.id = first + k as u32;
+            l.name = format!("{} · {}", base.name, pen.name);
+            l.pen = pen.id;
+            l.lines = Arc::default();
+            if let Some(image) = &mut l.image {
+                image.split = Some(Split {
+                    own: k,
+                    palette: palette.clone(),
+                });
+            }
+            l
+        });
+        let parts: Vec<Layer> = parts.collect();
+        self.layers.splice(i..=i, parts);
+        Some(first)
+    }
+
     pub fn next_layer_id(&self) -> u32 {
         self.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1
     }
@@ -311,5 +524,73 @@ impl PenJob {
             z: Vec::new(),
             hover: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn farbauszug() {
+        let palette = vec![[255, 0, 0], [0, 0, 255], [0, 0, 0]];
+        let tone = |own: usize, rgb| {
+            Split {
+                own,
+                palette: palette.clone(),
+            }
+            .tone(rgb)
+        };
+        // Rosa gehört halb deckend dem roten Stift, Grau dem schwarzen
+        assert!((tone(0, [255, 128, 128]) - 0.5).abs() < 0.01);
+        assert_eq!(tone(1, [255, 128, 128]), 1.0);
+        assert!((tone(2, [100, 100, 100]) - 0.39).abs() < 0.01);
+        for own in 0..3 {
+            assert_eq!(tone(own, [255; 3]), 1.0);
+        }
+    }
+
+    #[test]
+    fn stifte_ordnen_und_entfernen() {
+        let mut p = Project::default();
+        let yellow = p.add_pen("Gelb".into(), [250, 220, 40]);
+        let blue = p.add_pen("Blau".into(), [30, 60, 200]);
+        let ids: Vec<u32> = p.pens.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [yellow, blue, 1]);
+        let line = vec![vec![pt(0.0, 0.0), pt(1.0, 1.0)]];
+        p.layers.push(Layer::from_lines(1, "a".into(), blue, line));
+        p.remove_pen(blue);
+        assert_eq!(p.layers[0].pen, 1);
+        p.remove_pen(yellow);
+        p.remove_pen(1);
+        assert_eq!(p.pens.len(), 1);
+    }
+
+    #[test]
+    fn ausrichten_und_einrasten() {
+        let line = vec![vec![pt(0.0, 0.0), pt(10.0, 20.0)]];
+        let mut l = Layer::from_lines(1, "a".into(), 1, line);
+        let sheet = Rect::new(12.0, 1.0, 222.0, 149.0);
+        l.align(&sheet, false, 2);
+        l.align(&sheet, true, 0);
+        assert_eq!(l.placed_bounds().unwrap().max, sheet.max);
+        l.placement.center = pt(18.0, 50.3);
+        l.snap(Some(&sheet), 5.0, 2.0);
+        let b = l.placed_bounds().unwrap();
+        // X an der Blattkante, Y auf dem Raster
+        assert!((b.min.x - 12.0).abs() < 1e-9 && (b.min.y - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reparieren() {
+        let mut p = Project::default();
+        for _ in 0..2 {
+            p.layers.push(Layer::from_lines(3, "a".into(), 99, vec![]));
+        }
+        p.pens.clear();
+        p.repair();
+        assert_eq!(p.pens.len(), 1);
+        assert_ne!(p.layers[0].id, p.layers[1].id);
+        assert!(p.layers.iter().all(|l| l.pen == p.pens[0].id));
     }
 }

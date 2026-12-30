@@ -3,7 +3,8 @@
 Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebauten Prusa Core One.
 
 > In Arbeit. Bisher: SVG und Bilder (PNG, JPEG, WebP, BMP) importieren und bearbeiten,
-> Konturen und Schraffur, Prüfung und G-Code-Export, Einmessen und Druckerprofile.
+> Konturen und Schraffur, Ebenen, mehrere Stifte mit Kassettenwechsel, Projektdateien,
+> Prüfung und G-Code-Export, Einmessen und Druckerprofile.
 
 ```
 cargo run --release -p plotter-studio

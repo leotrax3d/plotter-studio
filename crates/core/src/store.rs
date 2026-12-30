@@ -1,9 +1,12 @@
-//! Druckerprofile als Dateien.
+//! Druckerprofile, Projekte und automatische Sicherung als Dateien.
 
+use crate::doc::Project;
 use crate::profile::Profile;
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const FORMAT: u32 = 1;
 
@@ -49,6 +52,111 @@ pub fn load_profile(path: &Path) -> Result<Profile, LoadError> {
         return Err(LoadError::TooNew);
     }
     Ok(file.profile)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProjectFile<P> {
+    plotter_studio_project: u32,
+    project: P,
+}
+
+pub fn save_project(path: &Path, project: &Project) -> io::Result<()> {
+    let file = ProjectFile {
+        plotter_studio_project: FORMAT,
+        project,
+    };
+    write_atomic(path, &serde_json::to_vec(&file)?)
+}
+
+pub fn load_project(path: &Path) -> Result<Project, LoadError> {
+    let data = std::fs::read(path).map_err(LoadError::Io)?;
+    let format = |e: serde_json::Error| LoadError::Format(e.to_string());
+    // Erst die Version, denn eine neuere Datei kann anders aufgebaut sein.
+    let head: ProjectFile<serde::de::IgnoredAny> = serde_json::from_slice(&data).map_err(format)?;
+    if head.plotter_studio_project > FORMAT {
+        return Err(LoadError::TooNew);
+    }
+    let file: ProjectFile<Project> = serde_json::from_slice(&data).map_err(format)?;
+    let mut project = file.project;
+    project.repair();
+    Ok(project)
+}
+
+/// Sicherung einer laufenden App. Eine Sperrdatei je Instanz zeigt, welche noch laufen.
+pub struct Autosave {
+    path: PathBuf,
+    /// Zählt Verwerfungen, damit ein später Schreibvorgang nichts wiederbelebt
+    epoch: Arc<Mutex<u64>>,
+    _lock: File,
+}
+
+pub struct AutosaveWriter {
+    path: PathBuf,
+    epoch: Arc<Mutex<u64>>,
+    started: u64,
+}
+
+impl Autosave {
+    /// Belegt einen Platz. Bevorzugt einen, auf dem eine abgestürzte App etwas zurückließ.
+    pub fn claim(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let mut free = None;
+        for i in 0..16 {
+            let lock = File::create(dir.join(format!("sicherung-{i}.lock")))?;
+            if lock.try_lock().is_err() {
+                continue;
+            }
+            let path = dir.join(format!("sicherung-{i}.json"));
+            let found = path.exists();
+            if found || free.is_none() {
+                free = Some(Self {
+                    path,
+                    epoch: Arc::default(),
+                    _lock: lock,
+                });
+            }
+            if found {
+                break;
+            }
+        }
+        free.ok_or_else(|| io::Error::other("kein freier Platz"))
+    }
+
+    /// Von einem Absturz übrig gebliebenes Projekt
+    pub fn leftover(&self) -> Option<Result<Project, LoadError>> {
+        self.path.exists().then(|| load_project(&self.path))
+    }
+
+    /// Hebt eine unlesbare Sicherung unter anderem Namen auf.
+    pub fn set_aside(&self) -> io::Result<PathBuf> {
+        let to = self.path.with_extension("defekt.json");
+        std::fs::rename(&self.path, &to).map(|()| to)
+    }
+
+    pub fn writer(&self) -> AutosaveWriter {
+        AutosaveWriter {
+            path: self.path.clone(),
+            epoch: self.epoch.clone(),
+            started: *self.epoch.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    pub fn discard(&self) {
+        let mut epoch = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
+        *epoch += 1;
+        // Fehlt die Datei, ist das Ziel schon erreicht.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl AutosaveWriter {
+    pub fn write(&self, project: &Project) -> io::Result<()> {
+        let epoch = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
+        if *epoch == self.started {
+            save_project(&self.path, project)?;
+        }
+        Ok(())
+    }
 }
 
 /// Ordner für Einstellungen des angemeldeten Nutzers.
@@ -117,6 +225,35 @@ mod tests {
         assert!(matches!(load_profile(&path), Err(LoadError::Format(_))));
         std::fs::write(&path, r#"{"plotter_studio_profile":99,"profile":{}}"#).unwrap();
         assert!(matches!(load_profile(&path), Err(LoadError::TooNew)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn projekt_und_sicherung() {
+        use crate::doc::Layer;
+        use crate::geom::pt;
+        let dir = std::env::temp_dir().join(format!("plotter-studio-p-{}", std::process::id()));
+        let mut p = Project::default();
+        let lines = vec![vec![pt(0.0, 0.0), pt(10.0, 5.0)]];
+        p.layers.push(Layer::from_lines(1, "a".into(), 1, lines));
+        let path = dir.join("a.plotter");
+        save_project(&path, &p).unwrap();
+        assert_eq!(load_project(&path).unwrap(), p);
+        std::fs::write(&path, r#"{"plotter_studio_project":9,"project":[]}"#).unwrap();
+        assert!(matches!(load_project(&path), Err(LoadError::TooNew)));
+
+        let one = Autosave::claim(&dir).unwrap();
+        let two = Autosave::claim(&dir).unwrap();
+        assert!(one.leftover().is_none() && one.path != two.path);
+        two.writer().write(&p).unwrap();
+        // Absturz der zweiten App, während die erste weiterläuft
+        drop(two);
+        let three = Autosave::claim(&dir).unwrap();
+        assert_eq!(three.leftover().unwrap().unwrap(), p);
+        let late = three.writer();
+        three.discard();
+        late.write(&p).unwrap();
+        assert!(three.leftover().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

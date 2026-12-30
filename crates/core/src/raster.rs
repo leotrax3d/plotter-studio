@@ -1,5 +1,6 @@
 //! Rasterbilder laden und bearbeiten. Das Original bleibt immer unverändert.
 
+use crate::doc::Split;
 use base64::Engine;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -289,7 +290,7 @@ fn crop_rect(p: &Picture, a: &Adjust) -> (usize, usize, usize, usize) {
     (x, y, w, h)
 }
 
-pub fn process(p: &Picture, a: &Adjust) -> Processed {
+pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>) -> Processed {
     let (x0, y0, w, h) = crop_rect(p, a);
     let (ow, oh) = output_size(p, a);
     let mut g = Gray::new(ow, oh, |x, y| {
@@ -301,7 +302,11 @@ pub fn process(p: &Picture, a: &Adjust) -> Processed {
             2 => (w - 1 - x, h - 1 - y),
             _ => (w - 1 - y, x),
         };
-        let [r, g, b] = p.rgb[(y0 + sy) * p.width + x0 + sx].map(|c| f32::from(c) / 255.0);
+        let rgb = p.rgb[(y0 + sy) * p.width + x0 + sx];
+        if let Some(s) = split {
+            return s.tone(rgb);
+        }
+        let [r, g, b] = rgb.map(|c| f32::from(c) / 255.0);
         0.299 * r + 0.587 * g + 0.114 * b
     });
     g.blur(a.blur);
@@ -353,7 +358,7 @@ mod tests {
     }
 
     fn values(a: Adjust) -> (usize, Vec<u8>) {
-        let g = process(&picture(), &a).gray;
+        let g = process(&picture(), &a, None).gray;
         let v = g.data.iter().map(|v| (v * 255.0).round() as u8).collect();
         (g.width, v)
     }

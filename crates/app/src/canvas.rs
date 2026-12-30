@@ -81,7 +81,7 @@ pub fn show(app: &mut Studio, ui: &mut egui::Ui) {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let map = navigate(app, ui, &response);
         background(app, &painter, map);
-        if matches!(app.stage, Stage::Image | Stage::Lines) {
+        if app.stage.edits() {
             edit(app, ui, &response, &painter, map);
         } else {
             preview(app, &painter, map);
@@ -369,8 +369,8 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
     let bounds = app
         .selected_layer()
         .filter(|l| l.visible)
-        .and_then(|l| l.placed_bounds());
-    let handles = bounds.map(|b| {
+        .and_then(|l| l.placed_bounds().map(|b| (b, l.locked)));
+    let handles = bounds.and_then(|(b, locked)| {
         let color = if area.contains_rect(&b, 0.001) {
             theme::ACCENT
         } else {
@@ -378,12 +378,15 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
         };
         let px = map.rect(&b);
         painter.rect_stroke(px, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
+        if locked {
+            return None;
+        }
         for c in corners(px) {
             let square = egui::Rect::from_center_size(c, vec2(7.0, 7.0));
             painter.rect_filled(square, 0.0, Color32::WHITE);
             painter.rect_stroke(square, 0.0, Stroke::new(1.0, color), StrokeKind::Outside);
         }
-        (px, b.center())
+        Some((px, b.center()))
     });
 
     let near_handle =
@@ -435,13 +438,17 @@ fn edit(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter, 
             });
         }
     }
+    let snap = (app.snap.then(|| app.project.paper.rect()), app.grid);
     if r.dragged_by(PointerButton::Primary)
         && let (Some(drag), Some(p)) = (app.view.drag, r.interact_pointer_pos())
         && let Some(l) = app.selected_layer()
     {
         let q = map.point(p);
         match drag {
-            Drag::Move { grab } => l.placement.center = q - grab,
+            Drag::Move { grab } => {
+                l.placement.center = q - grab;
+                l.snap(snap.0.as_ref(), snap.1, 6.0 / map.zoom);
+            }
             Drag::Scale { start, size } => {
                 let center = l.placed_bounds().map_or(l.placement.center, |b| b.center());
                 l.placement.scale = start * (q.dist(center) / size).max(0.001);

@@ -3,13 +3,14 @@
 use crate::calibrate::Calibration;
 use crate::canvas::View;
 use crate::jobs::{Done, Jobs};
+use crate::session::{Next, Session};
 use crate::{canvas, panels, text};
 use eframe::egui::{
     self, ColorImage, Key, KeyboardShortcut, Modifiers, TextureHandle, TextureOptions,
 };
 use plotter_core::doc::{Generated, ImageSource, Layer, Project};
 use plotter_core::gcode::Export;
-use plotter_core::geom::{Rect, bounds, pt};
+use plotter_core::geom::{Polyline, Rect, bounds, pt};
 use plotter_core::method::Control;
 use plotter_core::profile::Profile;
 use plotter_core::raster::Picture;
@@ -17,6 +18,7 @@ use plotter_core::store;
 use plotter_core::svg::SvgImport;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,9 +26,17 @@ pub enum Stage {
     #[default]
     Image,
     Lines,
+    Pens,
     Preview,
     Export,
     Calibrate,
+}
+
+impl Stage {
+    /// Lassen sich Ebenen auf der Zeichenfläche anfassen?
+    pub(crate) fn edits(self) -> bool {
+        matches!(self, Self::Image | Self::Lines | Self::Pens)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +50,7 @@ struct Ready {
     source: ImageSource,
     texture: TextureHandle,
     threshold: Option<f32>,
+    lines: Arc<Vec<Polyline>>,
 }
 
 struct Running {
@@ -68,10 +79,18 @@ pub struct Studio {
     pub notice: Option<Notice>,
     pub(crate) jobs: Jobs,
     /// Zählt jede Änderung am Projekt
-    revision: u64,
+    pub(crate) revision: u64,
+    pub(crate) session: Session,
+    pub selected_pen: Option<u32>,
+    /// An Blattkanten einrasten
+    pub snap: bool,
+    /// Rasterweite in mm, 0 schaltet es aus
+    pub grid: f64,
+    /// Ebene, deren Name gerade geändert wird
+    pub(crate) renaming: Option<u32>,
     export: Option<(u64, Box<Export>)>,
     export_running: bool,
-    name: String,
+    pub(crate) name: String,
     pub calibration: Calibration,
     /// Ordner für Einstellungen. Ohne ihn wird nichts gemerkt.
     config: Option<PathBuf>,
@@ -96,9 +115,14 @@ impl Default for Studio {
             notice: None,
             jobs: Jobs::default(),
             revision: 1,
+            session: Session::default(),
+            selected_pen: None,
+            snap: true,
+            grid: 0.0,
+            renaming: None,
             export: None,
             export_running: false,
-            name: "Zeichnung".into(),
+            name: text::UNTITLED.into(),
             calibration: Calibration::default(),
             config: None,
             saved_profile: Profile::default(),
@@ -155,6 +179,16 @@ impl Studio {
             }
         }
         app.saved_profile = app.project.profile.clone();
+        app.reset_history();
+        if let Some(dir) = &app.config {
+            match store::Autosave::claim(dir) {
+                Ok(a) => {
+                    app.session.autosave = Some(a);
+                    app.recover();
+                }
+                Err(e) => app.error(text::autosave_failed(&e.to_string())),
+            }
+        }
         app.refresh_profiles();
         app
     }
@@ -193,7 +227,7 @@ impl Studio {
         }
     }
 
-    fn use_profile(&mut self, p: Profile) {
+    pub(crate) fn use_profile(&mut self, p: Profile) {
         self.info(text::profile_loaded(&p.name));
         self.project.profile = p;
         self.touch();
@@ -307,28 +341,53 @@ impl Studio {
     }
 
     fn accept_lines(&mut self, ctx: &egui::Context, id: u32, source: ImageSource, g: Generated) {
-        let Some(l) = self.project.layers.iter_mut().find(|l| l.id == id) else {
+        // Unter derselben Nummer kann inzwischen eine andere Ebene liegen.
+        let same = |l: &&mut Layer| {
+            let image = l.image.as_ref();
+            l.id == id && image.is_some_and(|i| Arc::ptr_eq(&i.picture, &source.picture))
+        };
+        let Some(l) = self.project.layers.iter_mut().find(same) else {
             return;
         };
         let size = [g.gray.width, g.gray.height];
         let pixels = g.gray.data.iter().map(|v| (v * 255.0).round() as u8);
         let image = ColorImage::from_gray_iter(size, pixels);
         let texture = ctx.load_texture("bild", image, TextureOptions::LINEAR);
-        l.lines = g.lines;
+        let lines = Arc::new(g.lines);
+        l.lines = lines.clone();
         let ready = Ready {
             source,
             texture,
             threshold: g.threshold,
+            lines,
         };
         self.generated.insert(id, ready);
         self.touch();
+    }
+
+    /// Setzt nach dem Rückgängigmachen schon berechnete Linien wieder ein.
+    pub(crate) fn reuse_lines(&mut self) {
+        for l in &mut self.project.layers {
+            if let Some(r) = self.generated.get(&l.id)
+                && l.image.as_ref().is_some_and(|i| !r.source.differs(i))
+            {
+                l.lines = r.lines.clone();
+            }
+        }
+    }
+
+    pub(crate) fn duplicate(&mut self) {
+        if let Some(id) = self.selected.and_then(|id| self.project.duplicate(id)) {
+            self.selected = Some(id);
+            self.touch();
+        }
     }
 
     fn add_picture(&mut self, name: &str, picture: Picture) {
         self.info(text::image_imported(name, picture.width, picture.height));
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s).to_string();
         let id = self.project.next_layer_id();
-        let pen = self.project.pens.first().map_or(1, |p| p.id);
+        let pen = self.project.nearest_pen([0; 3]);
         let layer = Layer::from_image(id, stem.clone(), pen, picture, self.usable());
         self.project.layers.push(layer);
         self.selected = Some(id);
@@ -345,7 +404,7 @@ impl Studio {
         self.notice = Some(Notice { text, error: false });
     }
 
-    fn error(&mut self, text: String) {
+    pub(crate) fn error(&mut self, text: String) {
         self.notice = Some(Notice { text, error: true });
     }
 
@@ -392,7 +451,6 @@ impl Studio {
             .min(target.height() / b.height().max(1e-9))
             .min(1.0);
         let stem = name.rsplit_once('.').map_or(name, |(s, _)| s).to_string();
-        let pen = self.project.pens.first().map_or(1, |p| p.id);
         let several = import.groups.len() > 1;
         let mut count = 0;
         for g in import.groups {
@@ -404,7 +462,8 @@ impl Studio {
             } else {
                 stem.clone()
             };
-            let mut layer = Layer::from_lines(id, label, pen, g.lines);
+            let mut layer =
+                Layer::from_lines(id, label, self.project.nearest_pen(g.color), g.lines);
             let c = layer.placement.center;
             layer.placement.center = target.center() + (c - b.center()) * k;
             layer.placement.scale = pt(k, k);
@@ -477,6 +536,17 @@ impl Studio {
                 },
                 Done::Saved(Ok(path)) => self.info(text::saved(&path)),
                 Done::Saved(Err(e)) => self.error(text::save_failed(&e)),
+                Done::Project { path, result } => match result {
+                    Ok(p) => self.request(ctx, Next::Open(path, p)),
+                    Err(e) => self.error(text::project_error(&path, &e)),
+                },
+                Done::ProjectSaved {
+                    path,
+                    project,
+                    result,
+                } => self.project_saved(ctx, path, *project, result),
+                Done::ProjectNotSaved => self.project_not_saved(),
+                Done::Autosaved(result) => self.autosaved(result),
                 Done::Cancelled => {}
             }
         }
@@ -511,7 +581,10 @@ impl Studio {
         for path in dropped {
             self.jobs.import_path(ctx, path, tol);
         }
-        if self.profile_open || ctx.memory(|m| m.focused().is_some()) {
+        if self.profile_open
+            || self.session.asking.is_some()
+            || ctx.memory(|m| m.focused().is_some())
+        {
             return;
         }
         let image = ctx.input(|i| {
@@ -537,8 +610,31 @@ impl Studio {
             }
         }
         let hit = |m, k| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        // Mit Umschalt zuerst, sonst greift das kürzere Kürzel.
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        if hit(shift, Key::S) {
+            self.save_project(ctx, true);
+        }
+        if hit(Modifiers::COMMAND, Key::S) {
+            self.save_project(ctx, false);
+        }
+        if hit(shift, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
+            self.redo();
+        }
+        if hit(Modifiers::COMMAND, Key::Z) {
+            self.undo();
+        }
+        if hit(Modifiers::COMMAND, Key::N) {
+            self.request(ctx, Next::New);
+        }
         if hit(Modifiers::COMMAND, Key::O) {
+            self.jobs.open_project(ctx);
+        }
+        if hit(Modifiers::COMMAND, Key::I) {
             self.jobs.open_dialog(ctx, tol);
+        }
+        if hit(Modifiers::COMMAND, Key::D) {
+            self.duplicate();
         }
         if hit(Modifiers::COMMAND, Key::E) {
             self.save_gcode(ctx);
@@ -550,7 +646,8 @@ impl Studio {
             self.selected = None;
         }
         if (hit(Modifiers::NONE, Key::Delete) || hit(Modifiers::NONE, Key::Backspace))
-            && matches!(self.stage, Stage::Image | Stage::Lines)
+            && self.stage.edits()
+            && self.selected_layer().is_some_and(|l| !l.locked)
             && let Some(id) = self.selected
         {
             self.delete_layer(id);
@@ -568,6 +665,10 @@ impl Studio {
         canvas::show(self, ui);
         panels::profile_window(self, &ctx);
         self.update_lines(&ctx);
+        if !ctx.input(|i| i.pointer.any_down()) && self.project.sort_pens() {
+            self.touch();
+        }
+        self.update_session(&ctx);
         self.remember_profile(&ctx);
         self.update_export(&ctx);
     }

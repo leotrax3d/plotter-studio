@@ -9,9 +9,10 @@ use plotter_core::svg::{SvgError, SvgNote};
 
 pub const APP: &str = "Plotter-Studio";
 
-pub const STAGES: [(Stage, &str); 4] = [
+pub const STAGES: [(Stage, &str); 5] = [
     (Stage::Image, "Bild"),
     (Stage::Lines, "Linien"),
+    (Stage::Pens, "Stifte"),
     (Stage::Preview, "Vorschau"),
     (Stage::Export, "Export"),
 ];
@@ -24,6 +25,51 @@ pub const CLIPBOARD: &str = "Zwischenablage";
 pub const BUSY: &str = "Berechnung";
 
 pub const LAYERS: &str = "Ebenen";
+pub const LOCK: &str = "Sperren";
+pub const DUPLICATE: &str = "Duplizieren";
+pub const MOVE_UP: &str = "Nach oben";
+pub const MOVE_DOWN: &str = "Nach unten";
+pub const RENAME: &str = "Umbenennen";
+pub const FILE: &str = "Datei";
+pub const EDIT: &str = "Bearbeiten";
+pub const NEW: &str = "Neu";
+pub const OPEN: &str = "Öffnen …";
+pub const SAVE: &str = "Speichern";
+pub const SAVE_AS: &str = "Speichern unter …";
+pub const QUIT: &str = "Beenden";
+pub const UNDO: &str = "Rückgängig";
+pub const REDO: &str = "Wiederholen";
+pub const UNTITLED: &str = "Unbenannt";
+pub const UNSAVED_CHOICES: [&str; 3] = ["Speichern", "Verwerfen", "Abbrechen"];
+pub const RECOVERED: &str = "Nicht gespeichertes Projekt wiederhergestellt";
+pub const ALIGN: &str = "Ausrichten";
+pub const ALIGNMENTS: [&str; 6] = [
+    "Linke Blattkante",
+    "Waagrecht mittig",
+    "Rechte Blattkante",
+    "Obere Blattkante",
+    "Senkrecht mittig",
+    "Untere Blattkante",
+];
+pub const SNAP_SECTION: &str = "Einrasten";
+pub const SNAP: &str = "Blattkanten";
+pub const GRID: &str = "Raster";
+pub const PENS: &str = "Stifte";
+pub const ADD_PEN: &str = "Stift hinzufügen";
+pub const LIGHT_FIRST: &str = "Hell vor dunkel";
+pub const Z_CORRECTION: &str = "Z-Korrektur";
+pub const SPLIT: &str = "Nach Stiften trennen";
+pub const FROM_PROJECT: &str = "Aus Projektdatei";
+/// Vorschläge für neue Stifte
+pub const PEN_COLORS: [(&str, [u8; 3]); 7] = [
+    ("Rot", [208, 40, 44]),
+    ("Blau", [32, 82, 190]),
+    ("Grün", [34, 138, 70]),
+    ("Gelb", [244, 200, 40]),
+    ("Orange", [236, 124, 32]),
+    ("Violett", [122, 60, 160]),
+    ("Schwarz", [25, 25, 28]),
+];
 pub const SHOW: &str = "Ein- oder ausblenden";
 pub const DELETE: &str = "Löschen";
 
@@ -89,15 +135,6 @@ pub const STAT_TIME: &str = "Dauer";
 pub const REPORT: &str = "Prüfung";
 pub const ALL_GOOD: &str = "Keine Fehler";
 pub const SAVE_GCODE: &str = "G-Code speichern …";
-pub const BEFORE_START: &str = "Vor dem Start";
-/// Was der G-Code nicht verhindern kann.
-pub const BEFORE_START_LIST: [&str; 5] = [
-    "Kassette abgenommen",
-    "Düse kalt",
-    "Crash-Erkennung aus",
-    "Filamentsensor aus",
-    "Nach Stromausfall nie fortsetzen",
-];
 
 pub const PROFILE_TABS: [(usize, &str); 3] = [(0, "Drucker"), (1, "Vorlagen"), (2, "Profile")];
 pub const CLOSE: &str = "Schließen";
@@ -207,6 +244,47 @@ pub fn load_error(name: &str, e: &LoadError) -> String {
             )
         }
     }
+}
+
+pub fn project_error(path: &std::path::Path, e: &LoadError) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match e {
+        LoadError::Format(e) => {
+            format!(
+                "{name} ist kein Plotter-Projekt oder beschädigt ({e}). Es wurde nichts geändert."
+            )
+        }
+        _ => load_error(&name, e),
+    }
+}
+
+pub fn recovery_failed(e: &LoadError, kept: Option<&std::path::Path>) -> String {
+    let kept = kept.map_or_else(String::new, |p| {
+        format!(" Sie liegt unter {}.", p.display())
+    });
+    format!("Die Sicherung nach dem Absturz ist nicht lesbar ({e:?}).{kept}")
+}
+
+pub fn autosave_failed(e: &str) -> String {
+    format!("Automatische Sicherung nicht möglich ({e}). Speichere das Projekt von Hand.")
+}
+
+pub fn opened(name: &str) -> String {
+    format!("{name} geöffnet")
+}
+
+pub fn other_profile(name: &str, profile: &str) -> String {
+    format!(
+        "{name} geöffnet. Deine Druckerwerte gelten weiter, die der Datei („{profile}“) weichen ab."
+    )
+}
+
+pub fn unsaved(name: &str) -> String {
+    format!("Änderungen an „{name}“ speichern?")
+}
+
+pub fn title(name: &str, dirty: bool) -> String {
+    format!("{}{name} – {APP}", if dirty { "• " } else { "" })
 }
 
 pub fn dimensions(w: f64, h: f64) -> String {

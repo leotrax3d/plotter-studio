@@ -184,17 +184,35 @@ pub fn wide_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Re
     ui.add_enabled_ui(enabled, |ui| ui.add_sized(size, b)).inner
 }
 
+/// Farbfeld, etwa vor einem Stift- oder Ebenennamen
+pub fn swatch(ui: &mut Ui, color: [u8; 3]) {
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, HEIGHT), Sense::hover());
+    let r = Rect::from_center_size(rect.center(), vec2(11.0, 11.0));
+    let [red, g, b] = color;
+    ui.painter()
+        .rect_filled(r, 2.0, Color32::from_rgb(red, g, b));
+    let edge = Stroke::new(1.0, Color32::from_gray(110));
+    ui.painter().rect_stroke(r, 2.0, edge, StrokeKind::Inside);
+}
+
 #[derive(Clone, Copy)]
 pub enum Icon {
     Eye(bool),
+    Lock(bool),
     Trash,
+    Copy,
+    Up,
+    Down,
+    Plus,
+    /// Senkrecht? und Lage 0, 1, 2
+    Align(bool, usize),
 }
 
 /// Kleiner gezeichneter Knopf. `name` ist Hinweis und Name für Bildschirmleser.
 pub fn icon(ui: &mut Ui, icon: Icon, name: &str) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(20.0, HEIGHT), Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    let dim = matches!(icon, Icon::Eye(false));
+    let dim = matches!(icon, Icon::Eye(false) | Icon::Lock(false));
     let color = match (r.hovered(), dim) {
         (true, _) => Color32::WHITE,
         (_, true) => Color32::from_gray(90),
@@ -220,6 +238,49 @@ fn draw_icon(p: &egui::Painter, c: Pos2, icon: Icon, s: Stroke) {
                 p.circle_filled(c, 2.0, s.color);
             } else {
                 p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, -5.0)], s);
+            }
+        }
+        Icon::Lock(on) => {
+            let body = Rect::from_center_size(c + vec2(0.0, 2.0), vec2(9.0, 6.5));
+            p.rect_stroke(body, 1.0, s, StrokeKind::Middle);
+            // Offen steht der Bügel nach rechts versetzt.
+            let x = if on { 0.0 } else { 4.5 };
+            let arc = (0..=8).map(|i| {
+                let t = std::f32::consts::PI * i as f32 / 8.0;
+                c + vec2(x - 2.8 * t.cos(), -2.6 - 3.0 * t.sin())
+            });
+            let mut points = vec![c + vec2(x - 2.8, -1.2)];
+            points.extend(arc);
+            points.push(c + vec2(x + 2.8, if on { -1.2 } else { -2.6 }));
+            p.line(points, s);
+        }
+        Icon::Copy => {
+            for d in [-1.6, 1.6] {
+                let r = Rect::from_center_size(c + vec2(d, d), vec2(7.0, 8.0));
+                if d > 0.0 {
+                    p.rect_filled(r, 1.0, theme::PANEL);
+                }
+                p.rect_stroke(r, 1.0, s, StrokeKind::Middle);
+            }
+        }
+        Icon::Up | Icon::Down => {
+            let k = if matches!(icon, Icon::Up) { 1.0 } else { -1.0 };
+            p.line_segment([c + vec2(0.0, 4.5 * k), c + vec2(0.0, -4.5 * k)], s);
+            let tip = [vec2(-3.5, -1.0), vec2(0.0, -4.5), vec2(3.5, -1.0)];
+            p.line(tip.map(|v| c + vec2(v.x, v.y * k)).to_vec(), s);
+        }
+        Icon::Plus => {
+            p.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], s);
+            p.line_segment([c - vec2(0.0, 4.5), c + vec2(0.0, 4.5)], s);
+        }
+        Icon::Align(vertical, at) => {
+            let turn = |x: f32, y: f32| c + if vertical { vec2(y, x) } else { vec2(x, y) };
+            let edge = [-6.0, 0.0, 6.0][at];
+            p.line_segment([turn(edge, -6.5), turn(edge, 6.5)], s);
+            for (y, len) in [(-2.8, 10.0), (2.8, 6.0)] {
+                let from = [-4.5, -len / 2.0, 4.5 - len][at];
+                let bar = Rect::from_two_pos(turn(from, y - 1.3), turn(from + len, y + 1.3));
+                p.rect_filled(bar, 0.5, s.color);
             }
         }
         Icon::Trash => {

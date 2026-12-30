@@ -1,13 +1,13 @@
 //! Hintergrundarbeit. Ergebnisse kommen über einen Kanal zurück.
 
 use eframe::egui::{self, ColorImage};
-use plotter_core::doc::{Generated, ImageSource, PenJob};
+use plotter_core::doc::{Generated, ImageSource, PenJob, Project};
 use plotter_core::gcode::{self, Export};
 use plotter_core::geom::Rect;
 use plotter_core::method::{Cancelled, Control};
 use plotter_core::profile::Profile;
 use plotter_core::raster::{ImageError, Picture};
-use plotter_core::store::{self, LoadError};
+use plotter_core::store::{self, AutosaveWriter, LoadError};
 use plotter_core::svg::{self, SvgError, SvgImport};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,8 +41,29 @@ pub enum Done {
         name: String,
         result: Result<Box<Profile>, LoadError>,
     },
+    Project {
+        path: PathBuf,
+        result: Result<Box<Project>, LoadError>,
+    },
+    ProjectSaved {
+        path: PathBuf,
+        project: Box<Project>,
+        result: Result<(), String>,
+    },
+    /// Speichern-Dialog für das Projekt abgebrochen
+    ProjectNotSaved,
+    Autosaved(Result<(), String>),
     /// Dialog abgebrochen
     Cancelled,
+}
+
+pub const PROJECT_EXT: &str = "plotter";
+
+fn load_project(path: PathBuf) -> Done {
+    Done::Project {
+        result: store::load_project(&path).map(Box::new),
+        path,
+    }
 }
 
 pub struct Jobs {
@@ -81,6 +102,9 @@ fn import(name: String, data: &[u8], tolerance: f64) -> Done {
 }
 
 fn read_file(path: &Path, tolerance: f64) -> Done {
+    if path.extension().is_some_and(|e| e == PROJECT_EXT) {
+        return load_project(path.to_path_buf());
+    }
     let name = file_name(path);
     match std::fs::read(path) {
         Ok(data) => import(name, &data, tolerance),
@@ -165,6 +189,48 @@ impl Jobs {
         self.spawn(ctx, move || Done::Export {
             revision,
             export: Box::new(gcode::export(&profile, &jobs(), paper, &date)),
+        });
+    }
+
+    pub fn open_project(&mut self, ctx: &egui::Context) {
+        self.spawn(ctx, || {
+            let dialog = rfd::FileDialog::new().add_filter("Plotter-Projekt", &[PROJECT_EXT]);
+            dialog.pick_file().map_or(Done::Cancelled, load_project)
+        });
+    }
+
+    /// Ohne Pfad fragt ein Dialog danach.
+    pub fn save_project(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<PathBuf>,
+        name: String,
+        project: Project,
+    ) {
+        self.spawn(ctx, move || {
+            let ask = || {
+                rfd::FileDialog::new()
+                    .add_filter("Plotter-Projekt", &[PROJECT_EXT])
+                    .set_file_name(name)
+                    .save_file()
+            };
+            let Some(mut path) = path.or_else(ask) else {
+                return Done::ProjectNotSaved;
+            };
+            if path.extension().is_none() {
+                path.set_extension(PROJECT_EXT);
+            }
+            Done::ProjectSaved {
+                result: store::save_project(&path, &project).map_err(|e| e.to_string()),
+                project: Box::new(project),
+                path,
+            }
+        });
+    }
+
+    pub fn autosave(&mut self, ctx: &egui::Context, to: AutosaveWriter, project: Project) {
+        self.spawn(ctx, move || {
+            Done::Autosaved(to.write(&project).map_err(|e| e.to_string()))
         });
     }
 

@@ -183,6 +183,114 @@ fn bild_einfuegen_bearbeiten_skalieren() {
     assert_eq!(count(&h), 0);
 }
 
+#[test]
+fn rueckgaengig_und_wiederholen() {
+    let mut h = with_rosette();
+    let start = h.state().project.layers[1].placement.center;
+    h.state_mut().project.layers[1].placement.center = start + pt(5.0, 0.0);
+    h.state_mut().touch();
+    settle(&mut h);
+    h.key_press(Key::Delete);
+    settle(&mut h);
+    assert_eq!(h.state().project.layers.len(), 1);
+    let undo = |h: &mut Harness<'_, Studio>| {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        settle(h);
+    };
+    undo(&mut h);
+    assert_eq!(
+        h.state().project.layers[1].placement.center,
+        start + pt(5.0, 0.0)
+    );
+    undo(&mut h);
+    assert_eq!(h.state().project.layers[1].placement.center, start);
+    undo(&mut h);
+    assert!(h.state().project.layers.is_empty() && !h.state().dirty());
+    for _ in 0..3 {
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        settle(&mut h);
+    }
+    assert_eq!(h.state().project.layers.len(), 1);
+}
+
+#[test]
+fn farbauszug_mit_stiftwechsel() {
+    let mut h = app();
+    let red = h.state_mut().project.add_pen("Rot".into(), [208, 40, 44]);
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [60, 30],
+        &(0..60 * 30)
+            .flat_map(|i| {
+                if i % 60 < 30 {
+                    [220, 50, 50, 255]
+                } else {
+                    [40, 40, 40, 255]
+                }
+            })
+            .collect::<Vec<u8>>(),
+    );
+    h.event(egui::Event::PasteImage(std::sync::Arc::new(image)));
+    settle(&mut h);
+    let id = h.state().selected.unwrap();
+    h.state_mut().project.split_by_pens(id).unwrap();
+    h.state_mut().touch();
+    settle(&mut h);
+    let s = h.state();
+    assert_eq!(s.project.layers.len(), 2);
+    for l in &s.project.layers {
+        let left = l.pen == red;
+        assert!(!l.lines.is_empty());
+        assert!(
+            l.lines
+                .iter()
+                .flatten()
+                .all(|p| (p.x < 2.0) == left || p.x.abs() < 2.0)
+        );
+    }
+    let e = s.current_export().unwrap();
+    assert!(!e.report.blocked(), "{:?}", e.report.issues);
+    // Rot ist heller und kommt zuerst, dazwischen wird gewechselt, gehomt nur einmal.
+    let (a, b) = (
+        e.gcode.find("Rot einsetzen"),
+        e.gcode.find("Schwarz einsetzen"),
+    );
+    assert!(a.is_some() && a < b, "{}", &e.gcode[..1500]);
+    assert_eq!(e.gcode.lines().filter(|l| l.starts_with("G28")).count(), 1);
+}
+
+#[test]
+fn absturz_und_wiederherstellung() {
+    let dir = std::env::temp_dir().join(format!("plotter-studio-auto-{}", std::process::id()));
+    let start = || {
+        Harness::builder()
+            .with_size([1360.0, 860.0])
+            .with_context_setup(theme::apply)
+            .build_ui_state(
+                |ui, s: &mut Studio| s.show(ui),
+                Studio::with_config(Some(dir.clone())),
+            )
+    };
+    let mut h = start();
+    h.state_mut().set_autosave_delay(Duration::ZERO);
+    h.event(ball());
+    settle(&mut h);
+    let lines = h.state().project.layers[0].lines.len();
+    drop(h);
+    let mut h = start();
+    settle(&mut h);
+    assert!(h.state().dirty());
+    assert_eq!(h.state().project.layers[0].lines.len(), lines);
+    // Verworfen ist verworfen
+    h.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    h.run_steps(3);
+    h.get_by_label(text::UNSAVED_CHOICES[1]).click();
+    settle(&mut h);
+    assert!(h.state().project.layers.is_empty() && !h.state().dirty());
+    drop(h);
+    assert!(start().state().project.layers.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Bilder für README und Sichtprüfung: `SHOTS=ordner cargo test -p plotter-studio -- --ignored`
 #[test]
 #[ignore = "braucht eine GPU"]
@@ -211,6 +319,11 @@ fn bildschirmfotos() {
     shot(&mut h, "foto.png");
     h.state_mut().set_stage(Stage::Lines);
     shot(&mut h, "linien.png");
+    for (name, color) in &text::PEN_COLORS[..3] {
+        h.state_mut().project.add_pen((*name).into(), *color);
+    }
+    h.state_mut().set_stage(Stage::Pens);
+    shot(&mut h, "stifte.png");
     let mut h = app();
     h.state_mut().set_stage(Stage::Calibrate);
     shot(&mut h, "einmessen.png");
