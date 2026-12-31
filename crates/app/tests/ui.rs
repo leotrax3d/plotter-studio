@@ -113,7 +113,7 @@ fn einmessen_und_profil_merken() {
     h.get_by_label(text::CALIBRATE).click();
     settle(&mut h);
     assert_eq!(h.state().stage, Stage::Calibrate);
-    for label in ["Antasten", "Einstellen"] {
+    for label in ["Touch", "Manual"] {
         h.get_by_label(label).click();
         settle(&mut h);
         let e = h.state().current_export().unwrap();
@@ -121,7 +121,7 @@ fn einmessen_und_profil_merken() {
         assert_eq!(e.trace.strokes.len(), 3);
         assert!(h.query_by_label(text::CAL_APPLY).is_none());
     }
-    h.get_by_label("Fest").click();
+    h.get_by_label("Fixed").click();
     settle(&mut h);
     let e = h.state().current_export().unwrap();
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
@@ -266,8 +266,8 @@ fn farbauszug_mit_stiftwechsel() {
     // Rot ist heller und kommt zuerst, dazwischen wird gewechselt. Ganz gehomt wird nur
     // einmal, danach tastet jeder Stift für sich an.
     let (a, b) = (
-        e.gcode.find("Rot einsetzen"),
-        e.gcode.find("Schwarz einsetzen"),
+        e.gcode.find("insert the cassette with pen Rot"),
+        e.gcode.find("Out: Rot. In: Black"),
     );
     assert!(a.is_some() && a < b, "{}", &e.gcode[..1500]);
     let lines = |s: &str| e.gcode.lines().filter(|l| *l == s).count();
@@ -582,7 +582,7 @@ fn rest_testlauf_und_springen() {
     settle(&mut h);
     let e = h.state().current_export().unwrap();
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
-    assert!(e.gcode.contains("M0 Testlauf"));
+    assert!(e.gcode.contains("Did the pen stay above the paper"));
     let (total, strokes) = (e.trace.total_time(), e.trace.strokes.len());
     assert!(h.state().rest().is_none());
     h.state_mut().player.time = Some(total * 0.6);
@@ -885,16 +885,16 @@ fn zweites_verfahren_im_hintergrund() {
     let on = share.data.iter().filter(|v| **v > 127).count() as f64 / share.data.len() as f64;
     assert!((0.2..0.8).contains(&on), "{on}");
     let first = image(&h).method;
-    h.get_by_label("Spirale").click();
+    h.get_by_label("Spiral").click();
     settle(&mut h);
     assert!(matches!(
         image(&h).second.unwrap().method,
         Method::Spiral(_)
     ));
     assert_eq!(image(&h).method, first);
-    h.get_by_label("Bereich 1").click();
+    h.get_by_label("Area 1").click();
     settle(&mut h);
-    h.get_by_label("Netz").click();
+    h.get_by_label("Mesh").click();
     settle(&mut h);
     assert!(matches!(image(&h).method, Method::Mesh(_)));
     assert!(matches!(
@@ -1027,7 +1027,7 @@ fn bildschirmfotos_neues() {
     settle(&mut h);
     h.get_by_label(text::SECOND).click();
     settle(&mut h);
-    h.get_by_label("Spirale").click();
+    h.get_by_label("Spiral").click();
     h.key_press(Key::P);
     shot(&mut h, "zwei.png");
     let mut h = app();

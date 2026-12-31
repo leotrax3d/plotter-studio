@@ -35,6 +35,7 @@ pub enum IssueKind {
     Malformed,
     NotAllowed,
     HomingAfterCassette,
+    HomingTooEarly,
     Heating,
     Extrusion,
     RelativeMode,
@@ -303,8 +304,11 @@ fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &m
             ('G', 28 | 29, 0) => {
                 if ctx.touching(commands, i, pauses) {
                     // Der Stift tastet selbst an, X und Y bleiben gültig.
-                } else if pauses > 0 {
+                } else if pauses > 1 {
+                    // Nur zwischen „Kassette heraus“ und „Blatt auflegen“
                     err(IssueKind::HomingAfterCassette);
+                } else if pauses == 0 {
+                    err(IssueKind::HomingTooEarly);
                 } else if *num == 28 && words.is_empty() {
                     // Nur ein vollständiges G28 legt alle drei Achsen fest.
                     homed = true;
@@ -367,6 +371,18 @@ fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &m
                     err(IssueKind::NoModelCheck);
                 }
             }
+            // Kurz warten, damit der nächste Hinweis als neuer Dialog erscheint: Einen offenen
+            // Dialog aktualisiert die Firmware nicht (`IDialogMarlin::Change` ist leer).
+            ('G', 4, 0) => {
+                let short = |w: char, v: f64| match w {
+                    'P' => (0.0..=10_000.0).contains(&v),
+                    'S' => (0.0..=10.0).contains(&v),
+                    _ => false,
+                };
+                if !matches!(words.as_slice(), [(w, Some(v))] if short(*w, *v)) {
+                    err(IssueKind::Malformed);
+                }
+            }
             // Motoren an, Fortschritt, Lüfter aus, Anzeige, warten auf Bewegungsende
             ('M', 17 | 73 | 107 | 117 | 400, 0) => {}
             _ => err(IssueKind::NotAllowed),
@@ -403,6 +419,13 @@ fn check_pause(
     r: &mut Report,
 ) {
     let p = ctx.profile;
+    if ctx.stops.get(pauses - 1) == Some(&Stop::Ready) {
+        // Vor dem ersten Homing darf sich noch nichts bewegt haben.
+        if last.is_some() {
+            r.add(IssueKind::PauseWrongPlace, Some(c.line), None);
+        }
+        return;
+    }
     let Some(m) = last else {
         r.add(IssueKind::PauseWrongPlace, Some(c.line), None);
         return;

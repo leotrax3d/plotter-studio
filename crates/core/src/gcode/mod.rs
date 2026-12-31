@@ -109,6 +109,9 @@ pub fn export_rest(
     }
     jobs.retain(|j| !j.lines.is_empty());
     set_probe(&mut jobs, plan.probe);
+    if let Some(first) = jobs.first_mut() {
+        first.resume = true;
+    }
     (!jobs.is_empty()).then(|| export(profile, &jobs, plan.paper, date))
 }
 

@@ -70,20 +70,24 @@ fn versatz_im_gcode() {
 fn kein_homing_nach_dem_ersten_hinweis() {
     // Ohne Antasten gar keins, mit Antasten nur die eine erlaubte Form
     let touch = run(&Profile::default(), &jobs());
-    let rest = touch.gcode.split_once("M0 ").unwrap().1;
+    let rest = touch.gcode.split_once("Tape down").unwrap().1;
     let mut found = rest
         .lines()
         .filter(|l| l.contains("G28") || l.contains("G29"));
     assert!(found.all(|l| l == "G28 Z P"), "{rest}");
     let e = run(&with_height(HeightMode::Manual), &jobs());
     let cmds = parse::parse(&e.gcode);
-    let first = cmds.iter().position(|c| c.is('M', 0)).unwrap();
+    let prompt = |s: &str| cmds.iter().position(|c| c.is('M', 0) && c.raw.contains(s));
+    let ready = prompt("must be cold").unwrap();
+    let first = prompt("Tape down").unwrap();
+    let insert = prompt("Gruen").unwrap();
     let homing = |c: &parse::Command| c.is('G', 28) || c.is('G', 29);
-    assert!(cmds[..first].iter().any(homing));
+    assert!(ready < first && first < insert);
+    assert!(!cmds[..ready].iter().any(homing));
+    assert!(cmds[ready..first].iter().any(homing));
     assert!(!cmds[first..].iter().any(homing));
-    // Je Stift einsetzen und einstellen, am Ende abnehmen
-    assert_eq!(cmds.iter().filter(|c| c.is('M', 0)).count(), 5);
-    assert!(cmds[first].raw.contains("kalt") && cmds[first].raw.contains("Gruen"));
+    // Vorbereiten, Blatt, je Stift einsetzen und einstellen, am Ende abnehmen
+    assert_eq!(cmds.iter().filter(|c| c.is('M', 0)).count(), 7);
 }
 
 #[test]
@@ -233,7 +237,7 @@ fn fehlende_schritte() {
         ("G90", |k| *k == K::NoAbsoluteMode),
         ("M84 S0", |k| *k == K::TimeoutNotDisabled),
         ("G28", |k| *k == K::NoHoming),
-        ("M0 Duese", |k| matches!(k, K::PauseCount { .. })),
+        ("M0 Step 1/", |k| matches!(k, K::PauseCount { .. })),
     ];
     for (start, expect) in cases {
         let mut removed = false;
@@ -292,7 +296,7 @@ fn andruck() {
 #[test]
 fn farbname_kann_nichts_einschleusen() {
     let mut j = jobs();
-    j[0].pen.name = "Rot\nG28\n; {farbe}*".into();
+    j[0].pen.name = "Rot\nG28\n; {pen}*".into();
     let e = run(&Profile::default(), &j);
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
     j[0].pen.name = "ü".repeat(100);
@@ -386,15 +390,15 @@ fn testlauf_vor_dem_ersten_strich() {
         .iter()
         .filter(|c| c.is('M', 0))
         .count();
-    assert_eq!(pauses, 6);
+    assert_eq!(pauses, 8);
     let pens: Vec<_> = e.trace.strokes.iter().map(|s| s.pen).collect();
     assert_eq!(pens, [0, 0, 0, 1]);
     // Bis zum zweiten Hinweis bleibt der Stift oben.
-    let before = e.gcode.find("Testlauf fertig").unwrap();
+    let before = e.gcode.find("Test run finished").unwrap();
     assert!(!e.gcode[..before].contains(&format!("Z{} ", p.z_down())));
     // Fehlt der Hinweis oder ragt der Umriss hinaus, blockiert es.
     let bad = e.gcode.replace(
-        "M0 Testlauf fertig. Liegt das Blatt richtig? Dann weiter\n",
+        "M0 Step 5/8: Did the pen stay above the paper? If not, move the paper. Then draw\n",
         "",
     );
     let r = inspect(&p, &j, None, &bad).0;
@@ -495,7 +499,7 @@ fn stift_wird_auf_fahrhoehe_eingestellt() {
     assert_eq!(e.report.issues, vec![], "{}", e.gcode);
     // Kontakt Z 4, Abstand 1: Der Drucker wartet auf Z 5, gezeichnet wird auf Z 3.
     assert_eq!((p.z_up(), p.z_down()), (5.0, 3.0));
-    assert_eq!(e.gcode.matches("festklemmen").count(), 2);
+    assert_eq!(e.gcode.matches("then clamp it").count(), 2);
     let pens: Vec<_> = e.trace.strokes.iter().map(|s| s.pen).collect();
     assert_eq!(pens, [0, 0, 0, 1]);
     // Auf falscher Höhe oder ohne den Hinweis ist die Datei gesperrt.
@@ -540,7 +544,7 @@ fn stift_tastet_das_papier_an() {
         e.gcode.replacen(&format!("{setup}\n"), "", 1),
         // Zur falschen Zeit
         e.gcode
-            .replacen("; --- Ende", &format!("{block}; --- Ende"), 1),
+            .replacen("; --- End", &format!("{block}; --- End"), 1),
         format!("{}{block}", e.gcode),
         format!("{}G28 Z P\n", e.gcode),
     ] {
@@ -558,4 +562,77 @@ fn stift_tastet_das_papier_an() {
         i,
         IssueKind::SpringTooShort { .. }
     )));
+}
+
+#[test]
+fn bedienhinweise_fuehren_schritt_fuer_schritt() {
+    let paper = Some(Rect::new(20.0, 10.0, 230.0, 158.5));
+    let prompts = |e: &Export| -> Vec<String> {
+        let cmds = parse::parse(&e.gcode);
+        let m0 = cmds.iter().filter(|c| c.is('M', 0));
+        m0.map(|c| c.raw.to_string()).collect()
+    };
+    let mut j = jobs();
+    j[0].probe = Some(Rect::new(30.0, 50.0, 180.0, 130.0));
+    let e = export(&Profile::default(), &j, paper, "");
+    assert!(!e.report.blocked(), "{:?}", e.report.issues);
+    assert_eq!(
+        prompts(&e),
+        [
+            "M0 Step 1/8: Take out the pen cassette. The nozzle must be cold!",
+            "M0 Step 2/8: Tape down the paper, 210 x 148.5 mm. Front left corner at X20 Y10",
+            "M0 Step 3/8: Remove the cap and insert the cassette with pen Gruen",
+            "M0 Step 4/8: Is the pen tip 1 mm above the paper? If not, turn the printer off",
+            "M0 Step 5/8: Did the pen stay above the paper? If not, move the paper. Then draw",
+            "M0 Step 6/8: Swap the cassette. Out: Gruen. In: Schwarz, cap off",
+            "M0 Step 7/8: Is the pen tip 1 mm above the paper? If not, turn the printer off",
+            "M0 Step 8/8: Finished! Take out the pen cassette, then the paper",
+        ]
+    );
+    // Zwei Hinweise direkt nacheinander brauchen eine Pause, sonst bleibt der alte Text stehen.
+    let cmds = parse::parse(&e.gcode);
+    for w in cmds
+        .iter()
+        .filter(|c| !c.is('M', 117))
+        .collect::<Vec<_>>()
+        .windows(2)
+    {
+        assert!(!(w[0].is('M', 0) && w[1].is('M', 0)), "{}", w[1].raw);
+    }
+    // Beim Fortsetzen liegt das Blatt schon.
+    let rest = export_rest(&Profile::default(), &e, 0.0, &Project::default().plan(), "").unwrap();
+    assert!(!rest.report.blocked(), "{:?}", rest.report.issues);
+    assert!(prompts(&rest)[1].ends_with("Leave the paper exactly where it is"));
+    assert!(!rest.gcode.contains("Tape down"));
+    // Auch die längsten Namen und Maße passen in einen Befehl.
+    for x in &mut j {
+        x.pen.name = "W".repeat(60);
+    }
+    for height in [HeightMode::Fixed, HeightMode::Manual, HeightMode::Touch] {
+        let p = Profile {
+            gap: 1.25,
+            ..with_height(height)
+        };
+        let odd = Some(Rect::new(10.55, 0.55, 249.05, 180.05));
+        let r = export(&p, &j, odd, "").report;
+        assert!(!r.blocked(), "{height:?} {:?}", r.issues);
+    }
+}
+
+#[test]
+fn homing_nur_zwischen_den_ersten_beiden_hinweisen() {
+    let good = run(&Profile::default(), &jobs()).gcode;
+    let ready = good.lines().find(|l| l.starts_with("M0 Step 1/")).unwrap();
+    let paper = good.lines().find(|l| l.starts_with("M0 Step 2/")).unwrap();
+    let early = good.replacen(ready, &format!("G28\n{ready}"), 1);
+    assert!(has(&recheck(&early), |k| *k == IssueKind::HomingTooEarly));
+    let late = good.replacen(paper, &format!("{paper}\nG28"), 1);
+    assert!(has(&recheck(&late), |k| *k == IssueKind::HomingAfterCassette));
+    for dwell in ["G4", "G4 S600", "G4 P1000 S1", "G4 X1"] {
+        let bad = good.replacen("G4 P1000", dwell, 1);
+        assert!(
+            has(&recheck(&bad), |k| *k == IssueKind::Malformed),
+            "{dwell}"
+        );
+    }
 }

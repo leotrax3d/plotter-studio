@@ -1,7 +1,7 @@
 //! Schreibt G-Code aus Linien und Vorlagen.
 
 use super::coords::pen_to_nozzle;
-use super::stops::{TOUCH_COMMAND, TOUCH_RESET, height_point, touch_setup};
+use super::stops::{TOUCH_COMMAND, TOUCH_RESET, height_point, stops, touch_setup};
 use super::trace::PenZ;
 use crate::doc::PenJob;
 use crate::geom::{Point, Rect, pt};
@@ -58,17 +58,19 @@ pub fn format_duration(seconds: f64) -> String {
 }
 
 /// Platzhalter in Vorlagen. Unbekannte bleiben stehen und fallen in der Prüfung auf.
-fn fill(template: &str, profile: &Profile, color: &str) -> String {
+fn fill(template: &str, profile: &Profile, pen: &str, old_pen: &str, paper: &str) -> String {
     let mut out = template.to_string();
     for (key, value) in [
-        ("{farbe}", color.to_string()),
-        ("{z_wechsel}", num(profile.change_z)),
-        ("{wechsel_x}", num(profile.change_pos.x)),
-        ("{wechsel_y}", num(profile.change_pos.y)),
-        ("{z_oben}", num(profile.z_up())),
-        ("{z_unten}", num(profile.z_down())),
+        ("{paper}", paper.to_string()),
+        ("{old_pen}", old_pen.to_string()),
+        ("{pen}", pen.to_string()),
+        ("{z_change}", num(profile.change_z)),
+        ("{change_x}", num(profile.change_pos.x)),
+        ("{change_y}", num(profile.change_pos.y)),
+        ("{z_up}", num(profile.z_up())),
+        ("{z_down}", num(profile.z_down())),
         ("{f_z}", feed(profile.z_speed)),
-        ("{f_leer}", feed(profile.travel_speed)),
+        ("{f_travel}", feed(profile.travel_speed)),
     ] {
         out = out.replace(key, &value);
     }
@@ -76,6 +78,38 @@ fn fill(template: &str, profile: &Profile, color: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Nummeriert die Bedienhinweise durch, damit am Drucker zu sehen ist, wie viele noch kommen.
+fn number_steps(gcode: &str, total: usize) -> String {
+    let mut out = String::with_capacity(gcode.len() + 64);
+    let mut step = 0;
+    for line in gcode.lines() {
+        if line.starts_with("M0 ") {
+            step += 1;
+            out.push_str(&line.replace("{step}", &format!("{step}/{total}")));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Was mit dem Blatt zu tun ist. Maße auf 0,5 mm, genauer legt es niemand von Hand hin.
+fn paper_hint(paper: Option<Rect>, resume: bool) -> String {
+    let half = |v: f64| num((v * 2.0).round() / 2.0);
+    match paper {
+        _ if resume => "Leave the paper exactly where it is".into(),
+        Some(r) => format!(
+            "Tape down the paper, {} x {} mm. Front left corner at X{} Y{}",
+            half(r.width()),
+            half(r.height()),
+            half(r.min.x),
+            half(r.min.y)
+        ),
+        None => "Tape down a sheet of paper in the middle of the bed".into(),
+    }
 }
 
 pub fn generate(
@@ -88,6 +122,7 @@ pub fn generate(
     let mut g = String::new();
     let colors: Vec<String> = jobs.iter().map(color_name).collect();
     header(&mut g, profile, jobs, &colors, date, seconds);
+    let sheet = paper_hint(paper, jobs.first().is_some_and(|j| j.resume));
 
     for (i, job) in jobs.iter().enumerate() {
         let template = if i == 0 {
@@ -95,19 +130,23 @@ pub fn generate(
         } else {
             &profile.change_code
         };
-        let _ = writeln!(g, "; --- Stift {}: {} ---", i + 1, colors[i]);
-        g.push_str(&fill(template, profile, &colors[i]));
+        let old = i.checked_sub(1).map_or("", |n| &colors[n]);
+        let _ = writeln!(g, "; --- Pen {}: {} ---", i + 1, colors[i]);
+        g.push_str(&fill(template, profile, &colors[i], old, &sheet));
         set_height(&mut g, profile, job, paper);
         if let Some(r) = job.probe.filter(|_| i == 0) {
             probe(&mut g, profile, job, &r);
         }
+        let _ = writeln!(g, "M117 Drawing {}/{}: {}", i + 1, jobs.len(), colors[i]);
         draw(&mut g, profile, job);
     }
     if !jobs.is_empty() {
-        g.push_str("; --- Ende ---\n");
-        g.push_str(&fill(&profile.end_code, profile, ""));
+        let last = colors.last().map_or("", String::as_str);
+        g.push_str("; --- End ---\n");
+        g.push_str(&fill(&profile.end_code, profile, last, last, &sheet));
     }
-    g
+    let planned: Vec<&PenJob> = jobs.iter().collect();
+    number_steps(&g, stops(profile, &planned).len())
 }
 
 /// Stellt die Höhe eines frisch eingesetzten Stifts ein. Das Bett ist dabei noch unten.
@@ -121,12 +160,12 @@ fn set_height(g: &mut String, p: &Profile, job: &PenJob, paper: Option<Rect>) {
         HeightMode::Manual => {
             let _ = write!(
                 g,
-                "; --- Stifthoehe ---
+                "; --- Pen height ---
 G0 X{} Y{} F{ft}
 G1 Z{up} F{fz}
 M400
-M117 Stift einstellen
-M0 Stift {gap} mm ueber dem Papier festklemmen, dann weiter
+M117 Set the pen height
+M0 Step {{step}}: Slide the pen until its tip is {gap} mm above the paper, then clamp it
 ",
                 num(n.x),
                 num(n.y)
@@ -136,14 +175,15 @@ M0 Stift {gap} mm ueber dem Papier festklemmen, dann weiter
             let setup = touch_setup(n);
             let _ = write!(
                 g,
-                "; --- Stift tastet das Papier an ---
+                "; --- Pen touches the paper ---
+M117 Pen touches the paper, hands off
 {setup}
 {TOUCH_COMMAND}
 {TOUCH_RESET}
 G1 Z{up} F{fz}
 M400
-M117 Stifthoehe pruefen
-M0 Schwebt der Stift {gap} mm ueber dem Papier? Sonst abbrechen
+M117 Check the pen height
+M0 Step {{step}}: Is the pen tip {gap} mm above the paper? If not, turn the printer off
 "
             );
         }
@@ -156,7 +196,7 @@ fn probe(g: &mut String, p: &Profile, job: &PenJob, r: &Rect) {
     let (fz, ft) = (feed(p.z_speed), feed(p.travel_speed));
     let slow = feed(p.travel_speed.min(60.0));
     let (a, b) = (r.min, r.max);
-    g.push_str("; --- Testlauf ---\n");
+    g.push_str("; --- Test run ---\nM117 Test run, watch the pen\n");
     for (i, q) in [a, pt(b.x, a.y), b, pt(a.x, b.y), a]
         .into_iter()
         .enumerate()
@@ -168,14 +208,14 @@ fn probe(g: &mut String, p: &Profile, job: &PenJob, r: &Rect) {
             let _ = writeln!(g, "G1 Z{up} F{fz}");
         }
     }
-    g.push_str(&fill(PROBE_END, p, ""));
+    g.push_str(&fill(PROBE_END, p, "", "", ""));
 }
 
-const PROBE_END: &str = "G1 Z{z_wechsel} F{f_z}
-G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+const PROBE_END: &str = "G1 Z{z_change} F{f_z}
+G0 X{change_x} Y{change_y} F{f_travel}
 M400
-M117 Testlauf fertig
-M0 Testlauf fertig. Liegt das Blatt richtig? Dann weiter
+M117 Test run finished
+M0 Step {step}: Did the pen stay above the paper? If not, move the paper. Then draw
 ";
 
 fn header(
@@ -187,17 +227,12 @@ fn header(
     seconds: Option<f64>,
 ) {
     let _ = writeln!(g, "; Plotter-Studio {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(g, "; Datum: {}", ascii(date));
-    let _ = writeln!(g, "; Profil: {}", ascii(&p.name));
+    let _ = writeln!(g, "; Date: {}", ascii(date));
+    let _ = writeln!(g, "; Profile: {}", ascii(&p.name));
+    let _ = writeln!(g, "; Pen offset: X{} Y{}", num(p.offset.x), num(p.offset.y));
     let _ = writeln!(
         g,
-        "; Stiftversatz: X{} Y{}",
-        num(p.offset.x),
-        num(p.offset.y)
-    );
-    let _ = writeln!(
-        g,
-        "; Z: Kontakt {}, unten {}, oben {}, Wechsel {}",
+        "; Z: contact {}, down {}, up {}, change {}",
         num(p.contact()),
         num(p.z_down()),
         num(p.z_up()),
@@ -207,7 +242,7 @@ fn header(
         let [r, gr, b] = job.pen.color;
         let _ = writeln!(
             g,
-            "; Farbe: {name} #{r:02x}{gr:02x}{b:02x}, Korrektur X{} Y{} Z{}, Andruck {}",
+            "; Pen: {name} #{r:02x}{gr:02x}{b:02x}, correction X{} Y{} Z{}, press {}",
             num(job.pen.offset.x),
             num(job.pen.offset.y),
             num(job.pen.z_offset),
@@ -215,7 +250,7 @@ fn header(
         );
     }
     if let Some(s) = seconds {
-        let _ = writeln!(g, "; Dauer (geschaetzt): {}", format_duration(s));
+        let _ = writeln!(g, "; Estimated time: {}", format_duration(s));
     }
 }
 

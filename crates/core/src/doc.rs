@@ -89,7 +89,7 @@ impl Default for Pen {
     fn default() -> Self {
         Self {
             id: 1,
-            name: "Schwarz".into(),
+            name: "Black".into(),
             color: [25, 25, 28],
             width: 0.5,
             speed: 40.0,
@@ -883,6 +883,7 @@ impl Project {
 
     /// Macht Daten aus einer fremden Datei benutzbar.
     pub fn repair(&mut self) {
+        self.profile.upgrade();
         if self.pens.is_empty() {
             self.pens.push(Pen::default());
         }
@@ -1157,6 +1158,8 @@ pub struct PenJob {
     /// Testlauf vor dem ersten Strich um dieses Rechteck, danach wird gewartet.
     /// Gilt nur beim ersten Stift.
     pub probe: Option<Rect>,
+    /// Setzt eine angefangene Zeichnung fort, das Blatt liegt schon. Gilt nur beim ersten Stift.
+    pub resume: bool,
 }
 
 impl PenJob {
@@ -1167,6 +1170,7 @@ impl PenJob {
             z: Vec::new(),
             hover: Vec::new(),
             probe: None,
+            resume: false,
         }
     }
 }
@@ -1458,7 +1462,7 @@ mod tests {
             ..pen.kind()
         };
         let other = Pen::default().with(&plain);
-        assert_eq!((other.name.as_str(), other.width), ("Schwarz", 0.3));
+        assert_eq!((other.name.as_str(), other.width), ("Black", 0.3));
     }
 
     #[test]

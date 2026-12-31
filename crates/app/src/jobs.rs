@@ -162,7 +162,7 @@ impl Jobs {
         self.spawn(ctx, move || {
             rfd::FileDialog::new()
                 .add_filter(
-                    "Bilder und SVG",
+                    "Images and SVG",
                     &["svg", "svgz", "png", "jpg", "jpeg", "webp", "bmp"],
                 )
                 .pick_file()
@@ -226,7 +226,7 @@ impl Jobs {
 
     pub fn open_project(&mut self, ctx: &egui::Context) {
         self.spawn(ctx, || {
-            let dialog = rfd::FileDialog::new().add_filter("Plotter-Projekt", &[PROJECT_EXT]);
+            let dialog = rfd::FileDialog::new().add_filter("Plotter project", &[PROJECT_EXT]);
             dialog.pick_file().map_or(Done::Cancelled, load_project)
         });
     }
@@ -242,7 +242,7 @@ impl Jobs {
         self.spawn(ctx, move || {
             let ask = || {
                 rfd::FileDialog::new()
-                    .add_filter("Plotter-Projekt", &[PROJECT_EXT])
+                    .add_filter("Plotter project", &[PROJECT_EXT])
                     .set_file_name(name)
                     .save_file()
             };
@@ -268,7 +268,7 @@ impl Jobs {
 
     pub fn import_profile(&mut self, ctx: &egui::Context) {
         self.spawn(ctx, || {
-            let dialog = rfd::FileDialog::new().add_filter("Druckerprofil", &["json"]);
+            let dialog = rfd::FileDialog::new().add_filter("Printer profile", &["json"]);
             dialog
                 .pick_file()
                 .map_or(Done::Cancelled, |p| Done::Profile {
@@ -282,7 +282,7 @@ impl Jobs {
         self.spawn(ctx, move || {
             let name = format!("{}.json", store::file_stem(&profile.name));
             let dialog = rfd::FileDialog::new()
-                .add_filter("Druckerprofil", &["json"])
+                .add_filter("Printer profile", &["json"])
                 .set_file_name(name);
             let Some(mut path) = dialog.save_file() else {
                 return Done::Cancelled;
@@ -297,7 +297,7 @@ impl Jobs {
 
     pub fn save(&mut self, ctx: &egui::Context, name: String, file: GcodeFile) {
         self.spawn(ctx, move || {
-            let mut kinds = [("G-Code", "gcode"), ("Binärer G-Code", "bgcode")];
+            let mut kinds = [("G-code", "gcode"), ("Binary G-code", "bgcode")];
             if file.binary {
                 kinds.reverse();
             }

@@ -8,29 +8,76 @@ M104 S0
 M140 S0
 G90
 M84 S0
+M117 Prepare the printer
+M0 Step {step}: Take out the pen cassette. The nozzle must be cold!
+M117 Homing, keep clear
 G28
-G1 Z{z_wechsel} F{f_z}
-G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+G1 Z{z_change} F{f_z}
+G0 X{change_x} Y{change_y} F{f_travel}
 M400
-M117 Kassette {farbe} einsetzen
-M0 Duese muss kalt sein! Kassette {farbe} einsetzen, dann weiter
+M117 Place the paper
+M0 Step {step}: {paper}
+G4 P1000
+M117 Insert pen {pen}
+M0 Step {step}: Remove the cap and insert the cassette with pen {pen}
 "#;
 
-pub const DEFAULT_CHANGE: &str = r#"G1 Z{z_wechsel} F{f_z}
-G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+pub const DEFAULT_CHANGE: &str = r#"G1 Z{z_change} F{f_z}
+G0 X{change_x} Y{change_y} F{f_travel}
 M400
-M117 Kassette {farbe} einsetzen
-M0 Kassette {farbe} einsetzen, dann weiter
+M117 Change to pen {pen}
+M0 Step {step}: Swap the cassette. Out: {old_pen}. In: {pen}, cap off
 "#;
 
-pub const DEFAULT_END: &str = r#"G1 Z{z_wechsel} F{f_z}
-G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+pub const DEFAULT_END: &str = r#"G1 Z{z_change} F{f_z}
+G0 X{change_x} Y{change_y} F{f_travel}
 M400
-M117 Kassette abnehmen
-M0 Kassette abnehmen, dann weiter
+M117 Drawing finished
+M0 Step {step}: Finished! Take out the pen cassette, then the paper
 M84 S120
 M84
 "#;
+
+/// Hinweise und Platzhalter aus Vorlagen bis Version 0.1 und was heute dafür steht.
+/// Eigene Änderungen in den übrigen Zeilen bleiben erhalten.
+const OLD_LINES: [(&str, &str); 6] = [
+    (
+        "\nG28\n",
+        "\nM117 Prepare the printer
+M0 Step {step}: Take out the pen cassette. The nozzle must be cold!
+M117 Homing, keep clear
+G28\n",
+    ),
+    (
+        "M117 Kassette {farbe} einsetzen
+M0 Duese muss kalt sein! Kassette {farbe} einsetzen, dann weiter\n",
+        "M117 Place the paper
+M0 Step {step}: {paper}
+G4 P1000
+M117 Insert pen {pen}
+M0 Step {step}: Remove the cap and insert the cassette with pen {pen}\n",
+    ),
+    (
+        "M117 Kassette {farbe} einsetzen
+M0 Kassette {farbe} einsetzen, dann weiter\n",
+        "M117 Change to pen {pen}
+M0 Step {step}: Swap the cassette. Out: {old_pen}. In: {pen}, cap off\n",
+    ),
+    (
+        "M117 Kassette abnehmen
+M0 Kassette abnehmen, dann weiter\n",
+        "M117 Drawing finished
+M0 Step {step}: Finished! Take out the pen cassette, then the paper\n",
+    ),
+    ("{wechsel_", "{change_"),
+    ("{z_wechsel}", "{z_change}"),
+];
+const OLD_KEYS: [(&str, &str); 4] = [
+    ("{farbe}", "{pen}"),
+    ("{z_oben}", "{z_up}"),
+    ("{z_unten}", "{z_down}"),
+    ("{f_leer}", "{f_travel}"),
+];
 
 /// Tiefer als so unter dem Kontaktpunkt: Warnung.
 pub const PRESS_WARN: f64 = 3.0;
@@ -126,6 +173,30 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Bringt Vorlagen aus Version 0.1 auf den heutigen Stand. Was sich nicht zuordnen lässt,
+    /// bleibt stehen und fällt in der Prüfung auf.
+    pub fn upgrade(&mut self) {
+        // Nur Vorlagen mit dem alten ersten Hinweis brauchen einen weiteren vor dem Homing.
+        let start = self.start_code.contains(OLD_LINES[1].0);
+        for (i, code) in [
+            &mut self.start_code,
+            &mut self.change_code,
+            &mut self.end_code,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (n, (old, new)) in OLD_LINES.iter().chain(&OLD_KEYS).enumerate() {
+                if n == 0 {
+                    if i == 0 && start {
+                        *code = code.replacen(old, new, 1);
+                    }
+                } else {
+                    *code = code.replace(old, new);
+                }
+            }
+        }
+    }
     pub fn z_down(&self) -> f64 {
         self.contact() - self.press
     }
@@ -179,5 +250,58 @@ impl Profile {
     /// Ab dieser Tiefe unter dem Kontaktpunkt ist Schluss, mit 1 mm Reserve im Federweg.
     pub fn press_limit(&self) -> f64 {
         PRESS_BLOCK.min(self.spring_travel - 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alte_vorlagen_werden_uebernommen() {
+        let mut p = Profile {
+            start_code: r#"M862.3 P "COREONE"
+M104 S0
+M140 S0
+G90
+M84 S0
+G28
+G1 Z{z_wechsel} F{f_z}
+G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+M400
+M117 Kassette {farbe} einsetzen
+M0 Duese muss kalt sein! Kassette {farbe} einsetzen, dann weiter
+"#
+            .into(),
+            change_code: "G1 Z{z_wechsel} F{f_z}
+G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+M400
+M117 Kassette {farbe} einsetzen
+M0 Kassette {farbe} einsetzen, dann weiter
+"
+            .into(),
+            end_code: "G1 Z{z_wechsel} F{f_z}
+G0 X{wechsel_x} Y{wechsel_y} F{f_leer}
+M400
+M117 Kassette abnehmen
+M0 Kassette abnehmen, dann weiter
+M84 S120
+M84
+"
+            .into(),
+            ..Profile::default()
+        };
+        p.upgrade();
+        assert_eq!(p, Profile::default());
+        // Ein zweites Mal ändert nichts mehr.
+        p.upgrade();
+        assert_eq!(p, Profile::default());
+        // Eigene Zeilen bleiben.
+        p.end_code = "M107\nM117 Kassette abnehmen\nM0 Kassette abnehmen, dann weiter\n".into();
+        p.upgrade();
+        assert!(
+            p.end_code
+                .starts_with("M107\nM117 Drawing finished\nM0 Step")
+        );
     }
 }

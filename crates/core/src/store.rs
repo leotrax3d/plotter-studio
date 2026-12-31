@@ -64,7 +64,9 @@ pub fn load_profile(path: &Path) -> Result<Profile, LoadError> {
     if file.plotter_studio_profile > FORMAT {
         return Err(LoadError::TooNew);
     }
-    Ok(file.profile)
+    let mut profile = file.profile;
+    profile.upgrade();
+    Ok(profile)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,7 +134,7 @@ impl Autosave {
                 break;
             }
         }
-        free.ok_or_else(|| io::Error::other("kein freier Platz"))
+        free.ok_or_else(|| io::Error::other("no free slot"))
     }
 
     /// Von einem Absturz übrig gebliebenes Projekt
@@ -215,7 +217,7 @@ pub fn file_stem(name: &str) -> String {
         .collect();
     let s = s.trim();
     // Das Präfix umgeht reservierte Namen unter Windows (CON, NUL …).
-    format!("profil-{}", if s.is_empty() { "unbenannt" } else { s })
+    format!("profil-{}", if s.is_empty() { "unnamed" } else { s })
 }
 
 #[cfg(test)]

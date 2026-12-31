@@ -22,7 +22,7 @@ fn fail(e: impl std::fmt::Display) -> NetError {
 fn scaled(p: &Picture, w: u32, h: u32) -> Result<RgbImage, NetError> {
     let raw = p.rgb.as_flattened().to_vec();
     let img = RgbImage::from_raw(p.width as u32, p.height as u32, raw);
-    let img = img.ok_or_else(|| fail("Bildgröße"))?;
+    let img = img.ok_or_else(|| fail("image size"))?;
     Ok(resize(&img, w, h, FilterType::Triangle))
 }
 

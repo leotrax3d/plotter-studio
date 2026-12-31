@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Plotter-Studio
-Comment=Bilder und Vektorgrafiken als G-Code für den Stiftplotter
+Comment=Turn images and vector graphics into G-code for a pen plotter
 Exec=plotter-studio
 Icon=plotter-studio
 Categories=Graphics;VectorGraphics;

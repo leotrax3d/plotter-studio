@@ -47,7 +47,7 @@ pub fn top(app: &mut Studio, ui: &mut Ui) {
             file_menu(app, ui);
             edit_menu(app, ui);
             view_menu(app, ui);
-            if ui.button(text::IMPORT).on_hover_text("Strg+I").clicked() {
+            if ui.button(text::IMPORT).on_hover_text("Ctrl+I").clicked() {
                 app.jobs.open_dialog(ui.ctx(), app.tolerance);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -103,25 +103,25 @@ fn file_menu(app: &mut Studio, ui: &mut Ui) {
     ui.menu_button(text::FILE, |ui| {
         ui.set_min_width(230.0);
         let ctx = ui.ctx().clone();
-        if item(ui, text::NEW, "Strg+N", true) {
+        if item(ui, text::NEW, "Ctrl+N", true) {
             app.request(&ctx, Next::New);
         }
-        if item(ui, text::OPEN, "Strg+O", true) {
+        if item(ui, text::OPEN, "Ctrl+O", true) {
             app.jobs.open_project(&ctx);
         }
         ui.separator();
-        if item(ui, text::SAVE, "Strg+S", true) {
+        if item(ui, text::SAVE, "Ctrl+S", true) {
             app.save_project(&ctx, false);
         }
-        if item(ui, text::SAVE_AS, "Strg+Umschalt+S", true) {
+        if item(ui, text::SAVE_AS, "Ctrl+Shift+S", true) {
             app.save_project(&ctx, true);
         }
         ui.separator();
-        if item(ui, text::IMPORT, "Strg+I", true) {
+        if item(ui, text::IMPORT, "Ctrl+I", true) {
             app.jobs.open_dialog(&ctx, app.tolerance);
         }
         let ready = app.current_export().is_some();
-        if item(ui, text::SAVE_GCODE, "Strg+E", ready) {
+        if item(ui, text::SAVE_GCODE, "Ctrl+E", ready) {
             app.save_gcode(&ctx);
         }
         ui.separator();
@@ -141,10 +141,10 @@ fn grouped(app: &Studio) -> bool {
 fn edit_menu(app: &mut Studio, ui: &mut Ui) {
     ui.menu_button(text::EDIT, |ui| {
         ui.set_min_width(210.0);
-        if item(ui, text::UNDO, "Strg+Z", app.session.can_undo()) {
+        if item(ui, text::UNDO, "Ctrl+Z", app.session.can_undo()) {
             app.undo();
         }
-        if item(ui, text::REDO, "Strg+Umschalt+Z", app.session.can_redo()) {
+        if item(ui, text::REDO, "Ctrl+Shift+Z", app.session.can_redo()) {
             app.redo();
         }
         ui.separator();
@@ -152,22 +152,22 @@ fn edit_menu(app: &mut Studio, ui: &mut Ui) {
         if item(
             ui,
             text::SELECT_ALL,
-            "Strg+A",
+            "Ctrl+A",
             !app.project.layers.is_empty(),
         ) {
             app.select_everything();
         }
-        if item(ui, text::DUPLICATE, "Strg+D", count > 0) {
+        if item(ui, text::DUPLICATE, "Ctrl+D", count > 0) {
             app.duplicate();
         }
-        if item(ui, text::DELETE, "Entf", !app.movable().is_empty()) {
+        if item(ui, text::DELETE, "Del", !app.movable().is_empty()) {
             app.delete_selection();
         }
         ui.separator();
-        if item(ui, text::GROUP, "Strg+G", count > 1) {
+        if item(ui, text::GROUP, "Ctrl+G", count > 1) {
             app.group(true);
         }
-        if item(ui, text::UNGROUP, "Strg+Umschalt+G", grouped(app)) {
+        if item(ui, text::UNGROUP, "Ctrl+Shift+G", grouped(app)) {
             app.group(false);
         }
     });
@@ -188,7 +188,7 @@ fn view_menu(app: &mut Studio, ui: &mut Ui) {
         ui.separator();
         for (i, (stage, name)) in text::STAGES.into_iter().enumerate() {
             let b = egui::Button::new(name)
-                .shortcut_text(format!("Strg+{}", i + 1))
+                .shortcut_text(format!("Ctrl+{}", i + 1))
                 .selected(app.stage == stage);
             if ui.add(b).clicked() {
                 app.set_stage(stage);
@@ -532,7 +532,7 @@ fn transform_many(app: &mut Studio, ui: &mut Ui) {
             let (w, h) = (b.width(), b.height());
             let (mut nw, mut nh) = (w, h);
             let v = [&mut nw, &mut nh];
-            if pair(ui, text::SIZE, ["B", "H"], v, 0.1..=2000.0, &MM) {
+            if pair(ui, text::SIZE, ["W", "H"], v, 0.1..=2000.0, &MM) {
                 let k = if nw != w { nw / w } else { nh / h };
                 app.scale_by(&ids, b.center(), k);
             }
@@ -594,7 +594,7 @@ fn resize(l: &mut Layer, ui: &mut Ui) -> bool {
     let size = l.size();
     let mut new = size;
     let v = [&mut new.x, &mut new.y];
-    if !pair(ui, text::SIZE, ["B", "H"], v, 0.1..=2000.0, &MM) {
+    if !pair(ui, text::SIZE, ["W", "H"], v, 0.1..=2000.0, &MM) {
         return false;
     }
     let k = if new.x != size.x {
@@ -735,7 +735,7 @@ fn paper(app: &mut Studio, ui: &mut Ui) {
             std::mem::swap(&mut p.width, &mut p.height);
         }
         let v = [&mut p.width, &mut p.height];
-        pair(ui, text::SIZE, ["B", "H"], v, 10.0..=1000.0, &MM);
+        pair(ui, text::SIZE, ["W", "H"], v, 10.0..=1000.0, &MM);
         let v = [&mut p.origin.x, &mut p.origin.y];
         pair(ui, text::POSITION, ["X", "Y"], v, -500.0..=500.0, &MM);
         let (r, a) = (p.rect(), profile.drawing_area());
@@ -1686,7 +1686,7 @@ pub(crate) fn report(app: &mut Studio, ui: &mut Ui) {
             segments(ui, &mut binary, &text::FILE_FORMATS);
         });
         save = wide_button(ui, text::SAVE_GCODE, true, ok)
-            .on_hover_text("Strg+E")
+            .on_hover_text("Ctrl+E")
             .clicked();
     });
     // Ändert den G-Code nicht, also keine Neuberechnung.

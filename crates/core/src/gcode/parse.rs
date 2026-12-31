@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(c.word('X'), Some(10.0));
         assert_eq!(c.word('Y'), Some(-2.5));
         assert_eq!(c.word('E'), None);
-        for s in ["G1 X1 X2", "G1 X1.2.3", "{farbe}", "G", "G1 X5*33"] {
+        for s in ["G1 X1 X2", "G1 X1.2.3", "{pen}", "G", "G1 X5*33"] {
             assert_eq!(parse(s)[0].code, Code::Malformed, "{s}");
         }
         assert!(parse("; nur Kommentar\n\n").is_empty());

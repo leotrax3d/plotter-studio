@@ -20,6 +20,10 @@ pub const TOUCH_RESET: &str = "M851 X0 Y0 Z0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
+    /// Vor dem Homing: Kassette heraus, Düse kalt
+    Ready,
+    /// Blatt auflegen
+    Paper,
     /// Kassette einsetzen
     Change,
     /// Höhe des Stifts einstellen oder nach dem Antasten prüfen
@@ -37,7 +41,7 @@ impl Stop {
 }
 
 pub fn stops(profile: &Profile, jobs: &[&PenJob]) -> Vec<Stop> {
-    let mut out = Vec::new();
+    let mut out = vec![Stop::Ready, Stop::Paper];
     for (i, job) in jobs.iter().enumerate() {
         out.push(Stop::Change);
         if profile.height != HeightMode::Fixed {
