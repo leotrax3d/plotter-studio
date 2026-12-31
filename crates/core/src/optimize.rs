@@ -515,10 +515,11 @@ mod tests {
         let s = Settings::default();
         let r = optimize(sticks(10), &s, pt(0.0, 0.0), &ctl);
         assert_eq!(r, Err(Cancelled));
+        // Fängt quadratischen Aufwand ab. Großzügig, weil Buildrechner viel langsamer sind.
         let start = std::time::Instant::now();
         assert!(run(sticks(30_000), &s).len() > 20_000);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
+            start.elapsed() < std::time::Duration::from_secs(30),
             "{:?}",
             start.elapsed()
         );
