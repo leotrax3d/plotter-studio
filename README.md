@@ -8,9 +8,12 @@ Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebaut
 - **Bild zu Linien:** Zeichnung, Konturen, Mittellinie, Schraffur, Wellen, Punkte, Flowfield,
   Spirale, Raster, Relief, Schlaufen, Netz, Kacheln, Buchstaben, Skizze, mit Vorlagen und Linienglättung
 - **Effekte:** Tonbereich, Konturen dazu, runder Zuschnitt, Rahmen, Zittern, gestrichelt
-- **Pinsel:** Bildteile ausblenden oder dichter zeichnen
-- **SVG-Flächen** schraffieren, Verdecktes bleibt frei
+- **Porträt:** Hintergrund entfernen, Augen und Mund herausarbeiten, alles auf dem eigenen Rechner
+- **Zwei Verfahren in einem Bild**, getrennt nach Motiv und Hintergrund oder mit dem Pinsel
+- **Pinsel:** Bildteile ausblenden, dichter zeichnen oder einem Verfahren zuweisen
+- **SVG-Flächen** schraffieren, verdeckte Flächen und Umrisse bleiben weg
 - **Zeichnen:** Freihand, Linie, Rechteck, Ellipse, Text mit Einlinien-Schrift
+- **Stiftbibliothek:** Breite, Tempo, Andruck und Versatz für alle Projekte
 - **Mehrere Stifte:** Pause zum Kassettenwechsel, Farbauszug, Passermarken, Versatz je Stift
 - **Vorschau** aus dem fertigen G-Code, Wegoptimierung, Prüfung vor jedem Export
 - **Testlauf** mit angehobenem Stift, **Fortsetzen** ab einer beliebigen Stelle
@@ -108,4 +111,5 @@ sich nicht bewegt haben.
   oder die Datei im Dateimanager kopieren und einfügen.
 
 Lizenz: MIT. Die Schriften in `crates/core/fonts` sind die Hershey-Schriften von
-Dr. A. V. Hershey, ihre Bedingungen stehen in den Dateien.
+Dr. A. V. Hershey, ihre Bedingungen stehen in den Dateien. Die Netze für die Porträt-Hilfe stehen unter MIT und
+Apache 2.0, Quellen und Lizenzen liegen in `crates/core/models`.

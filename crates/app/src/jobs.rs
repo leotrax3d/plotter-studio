@@ -5,15 +5,37 @@ use plotter_core::doc::{Generated, ImageSource, Project};
 use plotter_core::gcode::thumb::Thumb;
 use plotter_core::gcode::{Export, bgcode};
 use plotter_core::method::{Cancelled, Control};
+use plotter_core::portrait::{self, NetError};
 use plotter_core::profile::Profile;
-use plotter_core::raster::{ImageError, Picture};
+use plotter_core::raster::{Face, ImageError, Mask, Picture};
 use plotter_core::store::{self, AutosaveWriter, LoadError};
 use plotter_core::svg::{self, SvgError, SvgImport};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+/// Wozu ein Bild untersucht wird
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wish {
+    HideBackground,
+    /// Hintergrund für das zweite Verfahren
+    SecondArea,
+    Faces,
+}
+
+pub enum Found {
+    Subject(Option<Mask>),
+    Faces(Vec<Face>),
+}
+
 pub enum Done {
+    /// Ergebnis der Bilderkennung, `picture` zeigt, zu welchem Bild es gehört
+    Portrait {
+        layer: u32,
+        picture: Arc<Picture>,
+        wish: Wish,
+        result: Result<Found, NetError>,
+    },
     Import {
         name: String,
         result: Result<SvgImport, SvgError>,
@@ -175,6 +197,18 @@ impl Jobs {
             layer,
             result: source.generate(&ctl),
             source: Box::new(source),
+        });
+    }
+
+    pub fn portrait(&mut self, ctx: &egui::Context, layer: u32, picture: Arc<Picture>, wish: Wish) {
+        self.spawn(ctx, move || Done::Portrait {
+            layer,
+            result: match wish {
+                Wish::Faces => portrait::faces(&picture).map(Found::Faces),
+                _ => portrait::subject(&picture).map(Found::Subject),
+            },
+            picture,
+            wish,
         });
     }
 

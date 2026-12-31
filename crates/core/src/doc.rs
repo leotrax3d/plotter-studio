@@ -1,14 +1,15 @@
 //! Das Dokument: Papier, Stifte, Ebenen.
 
-use crate::fill::{Area, Fill};
+use crate::fill::{self, Fill};
 use crate::font::Text;
 use crate::geom::{Placement, Point, Polyline, Rect, bounds, pt};
 use crate::method::effects::Effects;
-use crate::method::{Cancelled, Control, Field, Method, clip, run};
+use crate::method::{Cancelled, Control, Field, Method, clip, dots, hatch, run, simplify};
 use crate::optimize;
 use crate::profile::Profile;
-use crate::raster::{Adjust, Brush, Gray, Mask, Picture, output_size, process, to_source};
+use crate::raster::{Adjust, Brush, Face, Gray, Mask, Picture, output_size, process, to_source};
 use crate::smooth;
+use crate::svg::ColorGroup;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -37,6 +38,50 @@ impl Pen {
     pub fn lightness(&self) -> f64 {
         let [r, g, b] = self.color.map(f64::from);
         0.299 * r + 0.587 * g + 0.114 * b
+    }
+}
+
+/// Ein Stift in der Bibliothek, unabhängig vom Projekt
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PenKind {
+    pub name: String,
+    /// `None` bei allgemeinen Sorten. Dann bleiben Name, Farbe und Versatz des Stifts.
+    pub color: Option<[u8; 3]>,
+    pub width: f64,
+    pub speed: f64,
+    #[serde(default)]
+    pub press: Option<f64>,
+    #[serde(default)]
+    pub offset: Point,
+    #[serde(default)]
+    pub z_offset: f64,
+}
+
+impl Pen {
+    pub fn kind(&self) -> PenKind {
+        PenKind {
+            name: self.name.clone(),
+            color: Some(self.color),
+            width: self.width,
+            speed: self.speed,
+            press: self.press,
+            offset: self.offset,
+            z_offset: self.z_offset,
+        }
+    }
+
+    pub fn with(&self, k: &PenKind) -> Self {
+        let mut pen = Self {
+            width: k.width,
+            speed: k.speed,
+            press: k.press,
+            ..self.clone()
+        };
+        if let Some(color) = k.color {
+            (pen.name, pen.color) = (k.name.clone(), color);
+            (pen.offset, pen.z_offset) = (k.offset, k.z_offset);
+        }
+        pen
     }
 }
 
@@ -107,6 +152,42 @@ pub struct Layer {
     /// Ebenen mit derselben Nummer gehören zusammen.
     #[serde(default)]
     pub group: Option<u32>,
+    /// Linien, aus denen `lines` durch Schraffur und Effekte entsteht. `None`, solange beide
+    /// gleich sind. Bei Bildern unbenutzt.
+    #[serde(default)]
+    pub source: Option<Source>,
+    /// Effekte für Text, Formen und Vektorgrafik. Bilder haben eigene.
+    #[serde(default)]
+    pub effects: Effects,
+    /// Stand, zu dem `lines` gehört
+    #[serde(skip)]
+    built: Option<Built>,
+}
+
+/// Unveränderte Linien einer Ebene ohne Bild
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub all: Arc<Vec<Polyline>>,
+    /// Ohne das, was spätere Flächen verdecken. `None`, wenn nichts verdeckt ist.
+    pub visible: Option<Arc<Vec<Polyline>>>,
+    pub hide: bool,
+    /// Umriss der ganzen Zeichnung, wenn diese Ebene nur eine ihrer Farben ist. Danach
+    /// richten sich Rahmen und Zuschnitt.
+    #[serde(default)]
+    pub whole: Option<Rect>,
+}
+
+/// Alles, wovon die Linien einer Ebene ohne Bild abhängen, samt Maßstab
+type Built = (Option<fill::Key>, Effects, bool, f64);
+
+/// Ein zweites Verfahren für einen Teil des Bilds
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Second {
+    pub method: Method,
+    pub smooth: smooth::Settings,
+    pub fit: bool,
+    /// Über 127 gilt dieses Verfahren.
+    pub mask: Arc<Mask>,
 }
 
 /// Ein Bild samt Bearbeitung und Verfahren. Daraus werden die Linien berechnet.
@@ -129,6 +210,14 @@ pub struct ImageSource {
     /// Mit dem Pinsel ausgeblendet oder verdichtet
     #[serde(default)]
     pub mask: Option<Arc<Mask>>,
+    #[serde(default)]
+    pub second: Option<Second>,
+    /// Wie stark Augen und Mund herausgearbeitet werden, 0 bis 1
+    #[serde(default)]
+    pub focus: f32,
+    /// Gefundene Gesichter. `None`, solange niemand gesucht hat.
+    #[serde(default)]
+    pub faces: Option<Arc<Vec<Face>>>,
 }
 
 /// Farbauszug: Jeder Bildpunkt geht an den Stift, mit dem er sich am besten mischen lässt.
@@ -187,6 +276,13 @@ impl ImageSource {
             to_source(&self.picture, &self.adjust, x, y)
         });
         let path: Vec<_> = path.collect();
+        if matches!(brush, Brush::First | Brush::Second) {
+            if let Some(s) = &mut self.second {
+                let scale = s.mask.width as f64 / self.picture.width as f64;
+                Arc::make_mut(&mut s.mask).paint(&path, radius * k * scale, brush);
+            }
+            return;
+        }
         let mut mask = self.mask.take();
         let m = mask.get_or_insert_with(|| Arc::new(Mask::new(&self.picture)));
         let scale = m.width as f64 / self.picture.width as f64;
@@ -194,34 +290,124 @@ impl ImageSource {
         self.mask = mask.filter(|m| !m.is_neutral());
     }
 
+    pub fn hide_background(&mut self, subject: &Mask) {
+        let mut mask = self.mask.take();
+        let m = mask.get_or_insert_with(|| Arc::new(Mask::new(&self.picture)));
+        Arc::make_mut(m).hide_outside(subject);
+        self.mask = mask.filter(|m| !m.is_neutral());
+    }
+
+    fn fits(&self) -> (bool, Option<bool>) {
+        (self.fit, self.second.as_ref().map(|s| s.fit))
+    }
+
+    /// Schaltet das zweite Verfahren ein. Bis jemand malt, gehört ihm nichts.
+    pub fn add_second(&mut self) {
+        self.second = Some(Second {
+            method: Method::Hatch(hatch::Params::default()),
+            smooth: smooth::Settings::default(),
+            fit: true,
+            mask: Arc::new(Mask::filled(&self.picture, 0)),
+        });
+    }
+
+    /// Vertauscht die Einstellungen beider Verfahren. Zweimal aufgerufen ist alles wie vorher.
+    pub fn swap_methods(&mut self) {
+        if let Some(s) = &mut self.second {
+            std::mem::swap(&mut self.method, &mut s.method);
+            std::mem::swap(&mut self.smooth, &mut s.smooth);
+            std::mem::swap(&mut self.fit, &mut s.fit);
+        }
+    }
+
     pub fn generate(&self, ctl: &Control) -> Result<Generated, Cancelled> {
         ctl.check()?;
         let (split, mask) = (self.split.as_ref(), self.mask.as_deref());
-        let p = process(&self.picture, &self.adjust, split, mask);
-        // Punkte lassen sich nicht aufschneiden, alles andere wird erst danach ausgeblendet.
-        let dots = matches!(self.method, Method::Dots(_));
-        let gray = p.full.as_ref().filter(|_| !dots).unwrap_or(&p.gray);
-        let smoothing = self.smooth.on && self.method.follows_edges();
-        let fine = smoothing.then(|| smooth::refine(gray, self.mm_per_px));
-        let fine = fine.flatten();
-        let field = match &fine {
-            Some((gray, mm_per_px)) => Field {
-                gray,
-                mm_per_px: *mm_per_px,
-            },
-            None => Field {
-                gray,
-                mm_per_px: self.mm_per_px,
-            },
+        let faces = self.faces.as_ref().filter(|_| self.focus > 0.0);
+        let focus = faces.map(|f| (f.as_slice(), self.focus));
+        let p = process(&self.picture, &self.adjust, split, mask, focus);
+        let gray = p.full.as_ref().unwrap_or(&p.gray);
+        let second = self.second.as_ref();
+        let zone = second.map(|s| s.mask.project(&self.picture, &self.adjust));
+        let edges = |m: &Method, s: &smooth::Settings| s.on && m.follows_edges();
+        let any = edges(&self.method, &self.smooth)
+            || second.is_some_and(|s| edges(&s.method, &s.smooth));
+        let fine = any.then(|| smooth::refine(gray, self.mm_per_px)).flatten();
+        let raw = Field {
+            gray,
+            mm_per_px: self.mm_per_px,
         };
-        let mut method = self.method;
+        let field = fine.as_ref().map_or(raw, |(gray, mm_per_px)| Field {
+            gray,
+            mm_per_px: *mm_per_px,
+        });
+
+        let keep = p.keep.as_ref();
+        let first = Area {
+            keep,
+            zone: zone.as_ref().map(|z| (z, false)),
+        };
+        let mut lines = self.draw(&self.method, &self.smooth, gray, &field, &first, ctl)?;
+        if let Some(s) = second {
+            let part = Area {
+                keep,
+                zone: zone.as_ref().map(|z| (z, true)),
+            };
+            lines.extend(self.draw(&s.method, &s.smooth, gray, &field, &part, ctl)?);
+        }
+        let all = Area { keep, zone: None };
+        let open = |q: Point| all.open(q, self.mm_per_px, gray);
+        lines = self.effects.apply(lines, &field, open, ctl)?;
+        Ok(Generated {
+            lines,
+            gray: p.gray,
+            threshold: p.threshold,
+        })
+    }
+
+    /// Ein Verfahren in seinem Teil des Bilds
+    fn draw(
+        &self,
+        method: &Method,
+        settings: &smooth::Settings,
+        gray: &Gray,
+        fine: &Field,
+        area: &Area,
+        ctl: &Control,
+    ) -> Result<Vec<Polyline>, Cancelled> {
+        let open = |q: Point| area.open(q, self.mm_per_px, gray);
+        // Was frei verteilt wird, meidet den Rest von selbst. Sonst fransen die Ränder aus.
+        let shy = match method {
+            Method::Dots(_) | Method::Mesh(_) => Some(2.0),
+            Method::Halftone(h) if h.free => Some(2.0),
+            Method::Curves(_) => Some(1.0),
+            _ => None,
+        };
+        let masked = shy.filter(|_| area.limits()).map(|white| {
+            let value = |i: usize| if area.has(i) { gray.data[i] } else { white };
+            Gray::new(gray.width, gray.height, |x, y| value(y * gray.width + x))
+        });
+        let raw = Field {
+            gray: masked.as_ref().unwrap_or(gray),
+            mm_per_px: self.mm_per_px,
+        };
+        if let Method::Dots(d) = method {
+            // Punkte und eine Linie ohne Absetzen lassen sich nicht aufschneiden.
+            let mut lines = dots::run(d, &raw, ctl)?;
+            if masked.is_some() && !d.connect {
+                lines.retain(|l| l.iter().all(|&q| open(q)));
+            }
+            return Ok(lines);
+        }
+        let smoothing = settings.on && method.follows_edges();
+        let mut method = *method;
         if let (Method::Sketch(s), true) = (&mut method, smoothing) {
             // Unterhalb eines Bildpunkts gibt es keine Einzelheiten, nur Treppen.
             s.detail = s.detail.max(self.mm_per_px);
         }
-        let mut lines = run(&method, &field, ctl)?;
+        let mut lines = run(&method, if smoothing { fine } else { &raw }, ctl)?;
         if smoothing {
-            let reach = self.smooth.strength * self.mm_per_px.max(0.15);
+            let reach = settings.strength * self.mm_per_px.max(0.15);
             let half = self.size() * 0.5;
             lines.par_iter_mut().try_for_each(|l| {
                 ctl.check()?;
@@ -232,31 +418,60 @@ impl ImageSource {
                 Ok(())
             })?;
         }
-        lines = self.effects.apply(lines, &field, ctl)?;
-        if let Some(keep) = p.keep.as_ref().filter(|_| !dots) {
-            let keep = Field {
-                gray: keep,
-                mm_per_px: self.mm_per_px,
-            };
-            let step = (keep.mm_per_px * 0.5).clamp(0.05, 0.5);
-            lines = clip(lines, step, |p| keep.brightness(p) > 0.5);
+        if area.limits() {
+            let step = (self.mm_per_px * 0.5).clamp(0.05, 0.5);
+            lines = clip(lines, step, open);
         }
-        Ok(Generated {
-            lines,
-            gray: p.gray,
-            threshold: p.threshold,
-        })
+        Ok(lines)
     }
 
     /// Hängt das Ergebnis von etwas anderem ab als bei `other`?
     pub fn differs(&self, other: &Self) -> bool {
+        let found = |i: &Self| i.focus > 0.0 && i.faces.as_ref().is_some_and(|f| !f.is_empty());
+        self.edited(other) || found(self) != found(other)
+    }
+
+    /// Hat jemand etwas eingestellt? Gefundene Gesichter zählen nicht.
+    fn edited(&self, other: &Self) -> bool {
+        let second = |i: &Self| {
+            let s = i.second.as_ref();
+            s.map(|s| (s.method, s.smooth, Arc::as_ptr(&s.mask)))
+        };
         !Arc::ptr_eq(&self.picture, &other.picture)
             || (self.adjust, self.method, self.mm_per_px)
                 != (other.adjust, other.method, other.mm_per_px)
             || self.split != other.split
             || self.smooth != other.smooth
             || self.effects != other.effects
+            || self.focus != other.focus
+            || second(self) != second(other)
             || self.mask.as_ref().map(Arc::as_ptr) != other.mask.as_ref().map(Arc::as_ptr)
+    }
+}
+
+/// Teil eines Bilds, in dem ein Verfahren zeichnet
+struct Area<'a> {
+    keep: Option<&'a Gray>,
+    /// Maske des zweiten Verfahrens und ob es dieses ist
+    zone: Option<(&'a Gray, bool)>,
+}
+
+impl Area<'_> {
+    fn limits(&self) -> bool {
+        self.keep.is_some() || self.zone.is_some()
+    }
+
+    fn has(&self, i: usize) -> bool {
+        self.keep.is_none_or(|k| k.data[i] > 0.5)
+            && self.zone.is_none_or(|(z, on)| (z.data[i] > 127.0) == on)
+    }
+
+    fn open(&self, q: Point, mm_per_px: f64, like: &Gray) -> bool {
+        let (w, h) = (like.width, like.height);
+        let x = q.x / mm_per_px + w as f64 / 2.0;
+        let y = h as f64 / 2.0 - q.y / mm_per_px;
+        let at = |v: f64, n: usize| (v.max(0.0) as usize).min(n - 1);
+        self.has(at(y, h) * w + at(x, w))
     }
 }
 
@@ -279,70 +494,146 @@ impl Layer {
             fit: true,
             effects: Effects::default(),
             mask: None,
+            second: None,
+            focus: 0.0,
+            faces: None,
         });
         layer
     }
 
-    /// Linien und Flächen einer Farbe aus einer Vektorgrafik
+    /// Linien und Flächen einer Farbe aus einer Vektorgrafik. `whole` umschließt alle Farben.
     pub fn from_vector(
         id: u32,
         name: String,
         pen: &Pen,
-        color: [u8; 3],
-        lines: Vec<Polyline>,
-        areas: Vec<Area>,
+        g: ColorGroup,
+        whole: Option<Rect>,
     ) -> Self {
-        let own = areas.iter().filter(|a| a.own);
+        let own = g.areas.iter().filter(|a| a.own);
         let extent = own.flat_map(|a| a.rings.iter()).flatten();
-        let extent = Rect::around(extent.chain(lines.iter().flatten()).copied());
-        let mut layer = Self::from_lines(id, name, pen.id, lines);
-        if let Some(extent) = extent.filter(|_| areas.iter().any(|a| a.own)) {
-            let shift = |rings: &[Polyline], by: Point| -> Vec<Polyline> {
-                let ring = |r: &Polyline| r.iter().map(|&p| p + by).collect();
-                rings.iter().map(ring).collect()
-            };
-            let c = extent.center();
-            let outline = shift(&layer.lines, layer.placement.center - c);
-            layer.placement.center = c;
-            let areas = areas.into_iter().map(|a| Area {
-                rings: Arc::new(shift(&a.rings, c * -1.0)),
-                ..a
+        let extent = Rect::around(extent.chain(g.lines.iter().flatten()).copied());
+        let c = extent.map_or(pt(0.0, 0.0), |e| e.center());
+        let shift = |lines: &[Polyline]| -> Vec<Polyline> {
+            let line = |l: &Polyline| l.iter().map(|&p| p - c).collect();
+            lines.iter().map(line).collect()
+        };
+        let mut layer = Self::from_lines(id, name, pen.id, Vec::new());
+        layer.placement.center = c;
+        layer.source = Some(Source {
+            all: Arc::new(shift(&g.lines)),
+            visible: g.visible.as_deref().map(|v| Arc::new(shift(v))),
+            hide: true,
+            whole: whole.map(|w| Rect {
+                min: w.min - c,
+                max: w.max - c,
+            }),
+        });
+        if g.areas.iter().any(|a| a.own) {
+            let areas = g.areas.iter().map(|a| fill::Area {
+                rings: Arc::new(shift(&a.rings)),
+                ..a.clone()
             });
             // Hellere Flächen als die Tinte bekommen einen größeren Abstand.
             let ink = (255.0 - pen.lightness()).max(1.0);
             let light = Pen {
-                color,
+                color: g.color,
                 ..Pen::default()
             };
             let density = (255.0 - light.lightness()) / ink;
-            layer.fill = Some(Fill::new(areas.collect(), outline, density));
-            layer.fit_pen(pen.width);
+            layer.fill = Some(Fill::new(areas.collect(), density));
         }
+        layer.fit_pen(pen.width);
         layer
     }
 
-    /// Passt Abstände an den Stift an und erneuert die Schraffur, wenn sie überholt ist.
+    /// Passt Abstände an den Stift an und erneuert die Linien, wenn sie überholt sind.
     /// Liefert, ob sich etwas änderte.
     pub fn fit_pen(&mut self, width: f64) -> bool {
-        let mut changed = false;
-        if let Some(i) = self.image.as_mut().filter(|i| i.fit) {
-            let before = i.method;
-            i.method.fit_pen(width);
-            changed = i.method != before;
-        }
-        let scale = self.placement.scale.x.abs();
-        if let Some(f) = &mut self.fill {
-            if f.fit {
-                f.spacing = (width * 120.0 / f.density.max(0.05)).round() / 100.0;
+        if let Some(i) = &mut self.image {
+            let before = (i.method, i.second.as_ref().map(|s| s.method));
+            if i.fit {
+                i.method.fit_pen(width);
             }
-            let key = f.key(scale);
-            if f.built != Some(key) {
-                self.lines = Arc::new(f.lines(scale));
-                f.built = Some(key);
-                changed = true;
+            if let Some(s) = i.second.as_mut().filter(|s| s.fit) {
+                s.method.fit_pen(width);
+            }
+            return before != (i.method, i.second.as_ref().map(|s| s.method));
+        }
+        if let Some(f) = self.fill.as_mut().filter(|f| f.fit) {
+            f.spacing = (width * 120.0 / f.density.max(0.05)).round() / 100.0;
+        }
+        self.rebuild()
+    }
+
+    /// Linien vor Schraffur und Effekten
+    fn origin(&self) -> &Arc<Vec<Polyline>> {
+        self.source.as_ref().map_or(&self.lines, |s| &s.all)
+    }
+
+    /// Berechnet Schraffur und Effekte, wenn sich etwas geändert hat.
+    fn rebuild(&mut self) -> bool {
+        /// Gröber wird vereinfacht, was man auf dem Papier nicht sieht, in mm.
+        const UNSEEN: f64 = 0.01;
+        if self.source.is_none() && self.fill.is_none() && !self.effects.shapes() {
+            return false;
+        }
+        let source = self.source.get_or_insert_with(|| Source {
+            all: self.lines.clone(),
+            visible: None,
+            hide: false,
+            whole: None,
+        });
+        let scale = self.placement.scale.x.abs().max(1e-6);
+        let fill = self.fill.as_ref();
+        let key = (fill.map(Fill::key), self.effects, source.hide, scale);
+        if self.built == Some(key) {
+            return false;
+        }
+        self.built = Some(key);
+        let base = source.visible.as_ref().filter(|_| source.hide);
+        let base = base.unwrap_or(&source.all);
+        let mut lines = Vec::new();
+        if fill.is_none_or(|f| f.show_outline || !f.on) {
+            let thin = base.par_iter().map(|l| simplify(l, UNSEEN / scale));
+            lines = thin.collect();
+        }
+        if let Some(f) = fill {
+            lines.extend(f.lines(scale));
+        }
+        if self.effects.shapes()
+            && let Some(b) = self.framed(true)
+        {
+            // Zittern, Strichlängen und Rahmen gelten in mm auf dem Papier.
+            let (c, k) = (b.center(), 1.0 / scale);
+            for p in lines.iter_mut().flatten() {
+                *p = (*p - c) * scale;
+            }
+            let half = pt(b.width(), b.height()) * (0.5 * scale);
+            lines = self.effects.shape(lines, half);
+            for p in lines.iter_mut().flatten() {
+                *p = *p * k + c;
             }
         }
-        changed
+        self.lines = Arc::new(lines);
+        true
+    }
+
+    /// Umriss ohne Bild, bei einem Rahmen samt dessen Abstand. `whole` nimmt die übrigen
+    /// Farben derselben Zeichnung dazu.
+    fn framed(&self, whole: bool) -> Option<Rect> {
+        let area = self.fill.iter().flat_map(Fill::points);
+        let b = Rect::around(self.origin().iter().flatten().chain(area).copied())?;
+        let all = self.source.as_ref().and_then(|s| s.whole);
+        let all = all.filter(|_| whole || self.effects.frame);
+        let b = all.map_or(b, |w| w.union(&b));
+        if !self.effects.frame {
+            return Some(b);
+        }
+        let m = self.effects.margin.max(0.0) / self.placement.scale.x.abs().max(1e-6);
+        Some(Rect {
+            min: b.min - pt(m, m),
+            max: b.max + pt(m, m),
+        })
     }
 
     /// Textebene, deren erste Grundlinie bei `at` beginnt.
@@ -369,25 +660,32 @@ impl Layer {
             return;
         };
         let fresh = Self::from_lines(self.id, String::new(), self.pen, text.lines().0);
-        let side = |b: Rect| match text.align {
+        let align = text.align;
+        let side = |b: Rect| match align {
             0 => pt(b.min.x, b.max.y),
             1 => pt(b.center().x, b.max.y),
             _ => b.max,
         };
         let before = self.placed_bounds().map(side);
-        self.lines = fresh.lines;
+        self.replace_lines(fresh.lines);
         if let (Some(a), Some(b)) = (before, self.placed_bounds().map(side)) {
             self.placement.center = self.placement.center + (a - b);
         }
         self.name_by_text();
     }
 
+    /// Neue Grundlinien. Effekte folgen beim nächsten Anpassen an den Stift.
+    fn replace_lines(&mut self, lines: Arc<Vec<Polyline>>) {
+        self.lines = lines;
+        (self.source, self.built) = (None, None);
+    }
+
     /// Nimmt weitere Striche in Bettkoordinaten auf.
     pub fn append(&mut self, lines: Vec<Polyline>) {
-        let mut all = self.placed();
+        let mut all = self.place(self.origin());
         all.extend(lines);
         let fresh = Self::from_lines(self.id, String::new(), self.pen, all);
-        self.lines = fresh.lines;
+        self.replace_lines(fresh.lines);
         self.placement = fresh.placement;
     }
 
@@ -442,10 +740,7 @@ impl Layer {
                 let h = i.size() * 0.5;
                 Some(Rect::new(-h.x, -h.y, h.x, h.y))
             }
-            None => {
-                let area = self.fill.iter().flat_map(Fill::points);
-                Rect::around(self.lines.iter().flatten().chain(area).copied())
-            }
+            None => self.framed(false),
         }
     }
 
@@ -471,24 +766,31 @@ impl Layer {
             sketch: false,
             fill: None,
             group: None,
+            source: None,
+            effects: Effects::default(),
+            built: None,
         }
     }
 
     pub fn placed(&self) -> Vec<Polyline> {
-        self.lines
+        self.place(&self.lines)
+    }
+
+    fn place(&self, lines: &[Polyline]) -> Vec<Polyline> {
+        lines
             .iter()
             .map(|l| l.iter().map(|&p| self.placement.apply(p)).collect())
             .collect()
     }
 
     pub fn placed_bounds(&self) -> Option<Rect> {
-        if self.image.is_some() {
+        if self.image.is_some() || self.effects.shapes() {
             let b = self.local_bounds()?;
             let corners = [b.min, b.max, pt(b.min.x, b.max.y), pt(b.max.x, b.min.y)];
             return Rect::around(corners.map(|p| self.placement.apply(p)));
         }
         let area = self.fill.iter().flat_map(Fill::points);
-        let all = self.lines.iter().flatten().chain(area);
+        let all = self.origin().iter().flatten().chain(area);
         Rect::around(all.map(|&p| self.placement.apply(p)))
     }
 
@@ -539,20 +841,26 @@ impl Layer {
     /// Gleicher Inhalt? Berechnete Linien zählen nicht, sie folgen aus dem Bild.
     fn same(&self, o: &Self) -> bool {
         let content = match (&self.image, &o.image) {
-            (Some(a), Some(b)) => !a.differs(b),
-            (None, None) => match (&self.fill, &o.fill) {
-                (Some(a), Some(b)) => a.same(b),
-                (None, None) => Arc::ptr_eq(&self.lines, &o.lines),
-                _ => false,
-            },
+            (Some(a), Some(b)) => !a.edited(b),
+            (None, None) => {
+                let hide = |l: &Self| l.source.as_ref().is_some_and(|s| s.hide);
+                Arc::ptr_eq(self.origin(), o.origin())
+                    && hide(self) == hide(o)
+                    && match (&self.fill, &o.fill) {
+                        (Some(a), Some(b)) => a.same(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
             _ => false,
         };
         content
             && self.placement == o.placement
             && self.name == o.name
             && self.text == o.text
+            && self.effects == o.effects
             && (self.sketch, self.group) == (o.sketch, o.group)
-            && self.image.as_ref().map(|i| i.fit) == o.image.as_ref().map(|i| i.fit)
+            && self.image.as_ref().map(ImageSource::fits) == o.image.as_ref().map(ImageSource::fits)
             && (self.id, self.pen, self.visible, self.locked) == (o.id, o.pen, o.visible, o.locked)
     }
 }
@@ -593,6 +901,15 @@ impl Project {
                 && !(image.mm_per_px.is_finite() && image.mm_per_px > 0.0)
             {
                 image.mm_per_px = 0.1;
+            }
+            // Bis Version 1 standen die Umrisse bei der Schraffur.
+            if let Some(f) = l.fill.as_mut().filter(|_| l.source.is_none()) {
+                l.source = Some(Source {
+                    all: std::mem::take(&mut f.outline),
+                    visible: None,
+                    hide: false,
+                    whole: None,
+                });
             }
         }
     }
@@ -1038,6 +1355,110 @@ mod tests {
         p.pens[0].width = 0.3;
         assert!(!p.fit_pens());
         assert_eq!(spacing(&p), 1.2);
+    }
+
+    #[test]
+    fn effekte_auf_text() {
+        let text = Text {
+            text: "Hallo".into(),
+            ..Text::default()
+        };
+        let mut l = Layer::from_text(1, 1, text, pt(50.0, 60.0));
+        let (plain, before) = (l.lines.clone(), l.placed_bounds().unwrap());
+        l.effects.frame = true;
+        l.effects.dash = 2.0;
+        l.placement.scale = pt(2.0, 2.0);
+        assert!(l.fit_pen(0.5) && !l.fit_pen(0.5));
+        assert!(l.lines.len() > 2 * plain.len());
+        // Der Rahmen steht 3 mm um den doppelt so großen Text, egal wie groß der ist.
+        let b = l.placed_bounds().unwrap();
+        assert!((b.width() - 2.0 * before.width() - 6.0).abs() < 1e-6);
+        let drawn = bounds(&l.placed()).unwrap();
+        assert!((drawn.width() - b.width()).abs() < 1e-6);
+        // Anderer Text, dieselben Effekte
+        if let Some(t) = &mut l.text {
+            t.text = "Hallo Welt".into();
+        }
+        l.rebuild_text();
+        assert!(l.fit_pen(0.5));
+        assert!(l.placed_bounds().unwrap().width() > b.width());
+        l.effects = Effects::default();
+        assert!(l.fit_pen(0.5));
+        assert_eq!(bounds(&l.lines), bounds(l.origin()));
+    }
+
+    #[test]
+    fn zwei_verfahren_teilen_sich_das_bild() {
+        let picture = Picture {
+            width: 80,
+            height: 60,
+            rgb: vec![[90; 3]; 80 * 60],
+        };
+        let sheet = Rect::new(0.0, 0.0, 160.0, 120.0);
+        let one = Method::Dots(dots::Params {
+            connect: true,
+            light: 0.1,
+            line: 0.5,
+            ..Default::default()
+        });
+        let points = Method::Dots(dots::Params::default());
+        let hatch = Method::Hatch(hatch::Params::default());
+        for (a, b) in [(hatch, one), (one, hatch), (points, hatch), (hatch, hatch)] {
+            let mut l = Layer::from_image(1, String::new(), 1, picture.clone(), sheet);
+            let image = l.image.as_mut().unwrap();
+            image.adjust = Adjust::default();
+            image.method = a;
+            image.add_second();
+            let alone = image.generate(&Control::default()).unwrap().lines.len();
+            assert!(alone > 0);
+            // Rechts der Mitte gilt das zweite Verfahren.
+            let across: Vec<Point> = (-6..=6).map(|k| pt(45.0, f64::from(k) * 10.0)).collect();
+            image.paint(&across, 45.0, Brush::Second);
+            let s = image.second.as_mut().unwrap();
+            s.method = b;
+            let count = |image: &ImageSource, right: bool| {
+                let lines = image.generate(&Control::default()).unwrap().lines;
+                let dots = lines.iter().flat_map(|l| {
+                    let steps = l.windows(2).flat_map(|w| {
+                        let n = w[0].dist(w[1]).ceil().max(1.0);
+                        (0..n as usize).map(move |k| w[0] + (w[1] - w[0]) * (k as f64 / n))
+                    });
+                    steps.chain(l.last().copied())
+                });
+                let all = dots.collect::<Vec<_>>().into_iter();
+                let inside = all.filter(|p| p.y.abs() < 40.0 && p.x.abs() > 8.0);
+                inside.filter(|p| (p.x > 0.0) == right).count()
+            };
+            assert!(count(image, false) > 20 && count(image, true) > 20);
+            // Nur noch der linke Teil, wenn rechts ausgeblendet ist
+            image.paint(&across, 45.0, Brush::Hide);
+            assert!(count(image, false) > 20);
+            assert_eq!(count(image, true), 0);
+            image.swap_methods();
+            assert_eq!(image.method, b);
+        }
+    }
+
+    #[test]
+    fn stift_aus_der_bibliothek() {
+        let mine = Pen {
+            id: 7,
+            name: "Feder".into(),
+            color: [1, 2, 3],
+            width: 0.2,
+            press: Some(0.4),
+            offset: pt(0.1, 0.2),
+            ..Pen::default()
+        };
+        let pen = Pen::default().with(&mine.kind());
+        assert_eq!(pen, Pen { id: 1, ..mine });
+        let plain = PenKind {
+            color: None,
+            width: 0.3,
+            ..pen.kind()
+        };
+        let other = Pen::default().with(&plain);
+        assert_eq!((other.name.as_str(), other.width), ("Schwarz", 0.3));
     }
 
     #[test]

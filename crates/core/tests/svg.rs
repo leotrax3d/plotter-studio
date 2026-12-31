@@ -66,7 +66,7 @@ fn flaechen_werden_schraffiert() {
     let pen = Pen::default();
     for (n, g) in i.groups.into_iter().enumerate() {
         let name = format!("{:02x?}", g.color);
-        let l = Layer::from_vector(n as u32 + 1, name, &pen, g.color, g.lines, g.areas);
+        let l = Layer::from_vector(n as u32 + 1, name, &pen, g, None);
         p.layers.push(l);
     }
     let find = |p: &Project, c: &str| p.layers.iter().position(|l| l.name == c).unwrap();
@@ -98,4 +98,55 @@ fn flaechen_werden_schraffiert() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(back.layers[blue].lines.len(), after);
     assert_eq!(back.layers[blue].fill.as_ref().unwrap().areas.len(), 1);
+}
+
+#[test]
+fn verdecktes_und_grosse_kurven() {
+    use plotter_core::doc::{Layer, Pen};
+    // Blauer Kreis, den ein roter Kasten zur Hälfte verdeckt, dahinter eine Linie
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="6mm" height="6mm" viewBox="0 0 6 6">
+        <path d="M0 5.5H6" stroke="#0a0" fill="none"/>
+        <circle cx="3" cy="3" r="2" fill="#00f"/><rect x="3" y="0" width="3" height="6" fill="#f00"/></svg>"##;
+    let i = import(svg, 0.05).unwrap();
+    let pen = Pen::default();
+    let mut all = Vec::new();
+    for g in i.groups {
+        let name = format!("{:02x?}", g.color);
+        all.push(Layer::from_vector(1, name, &pen, g, None));
+    }
+    let find = |c: &str| all.iter().find(|l| l.name == c).unwrap();
+    let line = bounds(&find("[00, aa, 00]").placed()).unwrap();
+    assert!((line.width() - 3.0).abs() < 1e-3, "{line:?}");
+    assert!(
+        find("[ff, 00, 00]")
+            .source
+            .as_ref()
+            .unwrap()
+            .visible
+            .is_none()
+    );
+
+    // Von 6 mm auf 200 mm vergrößert bleibt der Kreis rund.
+    let mut circle = find("[00, 00, ff]").clone();
+    circle.fill.as_mut().unwrap().on = false;
+    circle.placement.scale = pt(200.0 / 6.0, 200.0 / 6.0);
+    circle.fit_pen(0.5);
+    let lines = circle.placed();
+    assert_eq!(lines.len(), 1);
+    let center = circle.placement.center;
+    let r = 2.0 * 200.0 / 6.0;
+    for w in lines[0].windows(2) {
+        let middle = (w[0] + w[1]) * 0.5;
+        assert!(
+            (middle.dist(center) - r).abs() < 0.08,
+            "{}",
+            middle.dist(center) - r
+        );
+    }
+    assert!(lines[0].iter().all(|p| p.x < center.x + 0.01));
+    // Auf Wunsch erscheint das Verdeckte wieder.
+    circle.source.as_mut().unwrap().hide = false;
+    assert!(circle.fit_pen(0.5));
+    let b = bounds(&circle.placed()).unwrap();
+    assert!((b.width() - 2.0 * r).abs() < 0.1);
 }

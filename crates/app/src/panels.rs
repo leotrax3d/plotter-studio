@@ -2,6 +2,7 @@
 
 use crate::app::{Pane, Stage, Studio, Tool};
 use crate::canvas::ZOOM_STEP;
+use crate::jobs::Wish;
 use crate::session::Next;
 use crate::widgets::{
     DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
@@ -9,14 +10,24 @@ use crate::widgets::{
 };
 use crate::{calibrate, depth::depth, gallery::gallery, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
-use plotter_core::doc::Layer;
+use plotter_core::doc::{ImageSource, Layer, Pen, PenKind};
+use plotter_core::fill::Fill;
 use plotter_core::gcode::emit::format_duration;
 use plotter_core::gcode::trace::PenZ;
 use plotter_core::method::effects::Effects;
 use plotter_core::method::halftone::Shape;
 use plotter_core::method::{Method, Preset, dots, halftone, mesh, sketch};
 use plotter_core::profile::{HeightMode, Profile};
-use plotter_core::raster::{Adjust, Threshold};
+use plotter_core::raster::{Adjust, Brush, Threshold};
+
+/// Überträgt nur die Felder, die sich gerade geändert haben.
+macro_rules! copy_changed {
+    ($to:expr, $now:expr, $before:expr; $($field:ident)*) => {
+        $(if $now.$field != $before.$field {
+            $to.$field = $now.$field;
+        })*
+    };
+}
 
 fn bar(margin: i8) -> Frame {
     Frame::new()
@@ -454,6 +465,7 @@ pub fn right(app: &mut Studio, ui: &mut Ui) {
                         } else {
                             text_settings(app, ui);
                             transform(app, ui);
+                            portrait(app, ui);
                             adjust(app, ui);
                         }
                     });
@@ -468,6 +480,7 @@ pub fn right(app: &mut Studio, ui: &mut Ui) {
                 }
                 Stage::Pens => {
                     pens(app, ui);
+                    library(app, ui);
                     depth(app, ui);
                     pen(app, ui);
                 }
@@ -484,10 +497,17 @@ fn brush(app: &mut Studio, ui: &mut Ui) {
         return;
     }
     let mut clear = false;
-    let painted = app.selected_layer().and_then(|l| l.image.as_ref());
-    let painted = painted.is_some_and(|i| i.mask.is_some());
+    let image = app.selected_layer().and_then(|l| l.image.as_ref());
+    let painted = image.is_some_and(|i| i.mask.is_some());
+    let areas = image.is_some_and(|i| i.second.is_some());
+    if !areas && matches!(app.brush, Brush::First | Brush::Second) {
+        app.brush = Brush::default();
+    }
     section(ui, text::BRUSH, |ui| {
         segments(ui, &mut app.brush, &text::BRUSHES);
+        if areas {
+            segments(ui, &mut app.brush, &text::BRUSH_AREAS);
+        }
         slider(ui, text::SIZE, &mut app.brush_size, 1.0..=100.0, 1, " mm");
         clear = wide_button(ui, text::BRUSH_CLEAR, false, painted).clicked();
     });
@@ -587,6 +607,27 @@ fn resize(l: &mut Layer, ui: &mut Ui) -> bool {
     }
     l.placement.scale = l.placement.scale * k;
     true
+}
+
+fn portrait(app: &mut Studio, ui: &mut Ui) {
+    let Some(l) = app.selected_layer() else {
+        return;
+    };
+    let id = l.id;
+    let Some(image) = &mut l.image else {
+        return;
+    };
+    let (mut hide, mut changed) = (false, false);
+    section(ui, text::PORTRAIT, |ui| {
+        hide = wide_button(ui, text::HIDE_BACKGROUND, false, true).clicked();
+        changed = slider(ui, text::FOCUS, &mut image.focus, 0.0..=1.0, 2, "");
+    });
+    if hide {
+        app.wish = Some((id, Wish::HideBackground));
+    }
+    if changed {
+        app.touch();
+    }
 }
 
 fn adjust(app: &mut Studio, ui: &mut Ui) {
@@ -788,22 +829,78 @@ fn built_in() -> Vec<Preset> {
     .collect()
 }
 
+/// Führt etwas so aus, als wären die Einstellungen des gewählten Bereichs die des Bilds.
+fn in_area<R>(
+    image: &mut ImageSource,
+    second: bool,
+    work: impl FnOnce(&mut ImageSource) -> R,
+) -> R {
+    if second {
+        image.swap_methods();
+    }
+    let out = work(image);
+    if second {
+        image.swap_methods();
+    }
+    out
+}
+
+/// Zweites Verfahren für einen Teil des Bilds
+fn areas(app: &mut Studio, ui: &mut Ui) {
+    let lead = app.lead(|l| l.image.is_some());
+    let mut second = app.second_area;
+    let (mut changed, mut detect) = (false, false);
+    let Some(id) = lead else {
+        return;
+    };
+    let Some(image) = app.layer_mut(id).and_then(|l| l.image.as_mut()) else {
+        return;
+    };
+    section(ui, text::AREAS_SECTION, |ui| {
+        let mut on = image.second.is_some();
+        if check(ui, &mut on, text::SECOND) {
+            changed = true;
+            if on {
+                image.add_second();
+                (second, detect) = (true, true);
+            } else {
+                image.second = None;
+            }
+        }
+        if on {
+            segments(ui, &mut second, &text::AREAS);
+            detect |= wide_button(ui, text::AREA_FROM_BACKGROUND, false, true).clicked();
+        } else {
+            second = false;
+        }
+    });
+    app.second_area = second;
+    if detect {
+        app.wish = Some((id, Wish::SecondArea));
+    }
+    if changed {
+        app.touch();
+    }
+}
+
 fn presets(app: &mut Studio, ui: &mut Ui) {
     let pens = app.project.pens.clone();
-    let Some(l) = app.selected_layer() else {
+    let lead = app.lead(|l| l.image.is_some());
+    let second = app.second_area;
+    let Some((id, l)) = lead.and_then(|id| Some((id, app.layer_mut(id)?))) else {
         return;
     };
     let width = pens.iter().find(|p| p.id == l.pen).map_or(0.5, |p| p.width);
-    let Some(image) = &l.image else {
+    let Some(image) = &mut l.image else {
         return;
     };
-    let now = Preset {
+    let now = in_area(image, second, |i| Preset {
         name: String::new(),
-        method: image.method,
-        smooth: image.smooth,
-        fit: image.fit,
-        effects: image.effects,
-    };
+        method: i.method,
+        smooth: i.smooth,
+        fit: i.fit,
+        effects: i.effects,
+    });
     let list = built_in();
     let own = list.len();
     let list: Vec<Preset> = list
@@ -872,56 +969,107 @@ fn presets(app: &mut Studio, ui: &mut Ui) {
     if store {
         app.store_presets();
     }
-    if let Some(i) = choose
-        && let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut())
-    {
+    if let Some(i) = choose {
         let p = &list[i];
-        image.method = fitted(p);
-        (image.smooth, image.fit, image.effects) = (p.smooth, p.fit, p.effects);
-        app.touch();
-    }
-}
-
-/// Schraffur gefüllter Flächen aus Vektorgrafiken
-fn fill(app: &mut Studio, ui: &mut Ui) {
-    let Some(f) = app.selected_layer().and_then(|l| l.fill.as_mut()) else {
-        return;
-    };
-    let before = f.clone();
-    section(ui, text::FILL, |ui| {
-        check(ui, &mut f.on, text::FILL_ON);
-        if f.on {
-            check(ui, &mut f.show_outline, text::OUTLINE);
-            check(ui, &mut f.fit, text::FIT_PEN);
-            if f.fit {
-                slider(ui, text::DENSITY, &mut f.density, 0.1..=1.0, 2, "");
+        let set = |l: &mut Layer| {
+            let Some(image) = &mut l.image else {
+                return;
+            };
+            if second && image.second.is_none() {
+                return;
             }
-            spacing(ui, f.fit, text::SPACING, &mut f.spacing, 0.1..=10.0);
-            slider(ui, text::ANGLE, &mut f.angle, -90.0..=90.0, 0, "°");
-            check(ui, &mut f.cross, text::CROSS);
+            in_area(image, second, |i| {
+                i.method = fitted(p);
+                (i.smooth, i.fit, i.effects) = (p.smooth, p.fit, p.effects);
+            });
+        };
+        if let Some(l) = app.layer_mut(id) {
+            set(l);
         }
-    });
-    if !f.same(&before) {
+        app.follow(id, set);
         app.touch();
     }
 }
 
-fn effects(ui: &mut Ui, e: &mut Effects) {
+/// Schraffur gefüllter Flächen und verdeckte Linien aus Vektorgrafiken
+fn fill(app: &mut Studio, ui: &mut Ui) {
+    fn covered(l: &Layer) -> bool {
+        l.source.as_ref().is_some_and(|s| s.visible.is_some())
+    }
+    if let Some(id) = app.lead(|l| l.fill.is_some())
+        && let Some(f) = app.layer_mut(id).and_then(|l| l.fill.as_mut())
+    {
+        let before = f.clone();
+        section(ui, text::FILL, |ui| {
+            check(ui, &mut f.on, text::FILL_ON);
+            if f.on {
+                check(ui, &mut f.show_outline, text::OUTLINE);
+                check(ui, &mut f.fit, text::FIT_PEN);
+                if f.fit {
+                    slider(ui, text::DENSITY, &mut f.density, 0.1..=1.0, 2, "");
+                }
+                spacing(ui, f.fit, text::SPACING, &mut f.spacing, 0.1..=10.0);
+                slider(ui, text::ANGLE, &mut f.angle, -90.0..=90.0, 0, "°");
+                check(ui, &mut f.cross, text::CROSS);
+            }
+        });
+        let now = f.clone();
+        if !now.same(&before) {
+            let set = |to: &mut Fill| {
+                copy_changed!(to, now, before; on show_outline fit density spacing angle cross);
+            };
+            app.follow(id, |l| l.fill.iter_mut().for_each(set));
+            app.touch();
+        }
+    }
+    if let Some(id) = app.lead(covered)
+        && let Some(s) = app.layer_mut(id).and_then(|l| l.source.as_mut())
+    {
+        let mut changed = false;
+        section(ui, text::OUTLINE, |ui| {
+            changed = check(ui, &mut s.hide, text::COVERED);
+        });
+        let hide = s.hide;
+        if changed {
+            app.follow(id, |l| {
+                if let Some(s) = l.source.as_mut().filter(|s| s.visible.is_some()) {
+                    s.hide = hide;
+                }
+            });
+            app.touch();
+        }
+    }
+}
+
+fn effects_of(l: &mut Layer) -> &mut Effects {
+    match &mut l.image {
+        Some(i) => &mut i.effects,
+        None => &mut l.effects,
+    }
+}
+
+/// `tones` zeigt, was nur mit einem Bild geht.
+fn effects(ui: &mut Ui, e: &mut Effects, tones: bool) {
     section(ui, text::EFFECTS, |ui| {
-        if slider(ui, text::DARK_FROM, &mut e.dark_from, 0.0..=1.0, 2, "") {
-            e.dark_to = e.dark_to.max(e.dark_from);
-        }
-        if slider(ui, text::DARK_TO, &mut e.dark_to, 0.0..=1.0, 2, "") {
-            e.dark_from = e.dark_from.min(e.dark_to);
-        }
-        check(ui, &mut e.contours, text::ADD_CONTOURS);
-        if e.contours {
-            slider(ui, text::LEVELS, &mut e.contour_levels, 1..=16, 0, "");
+        if tones {
+            if slider(ui, text::DARK_FROM, &mut e.dark_from, 0.0..=1.0, 2, "") {
+                e.dark_to = e.dark_to.max(e.dark_from);
+            }
+            if slider(ui, text::DARK_TO, &mut e.dark_to, 0.0..=1.0, 2, "") {
+                e.dark_from = e.dark_from.min(e.dark_to);
+            }
+            check(ui, &mut e.contours, text::ADD_CONTOURS);
+            if e.contours {
+                slider(ui, text::LEVELS, &mut e.contour_levels, 1..=16, 0, "");
+            }
         }
         row(ui, text::CROP_SHAPE, |ui| {
             segments(ui, &mut e.crop, &text::CROPS)
         });
         check(ui, &mut e.frame, text::FRAME);
+        if e.frame && !tones {
+            slider(ui, text::FRAME_MARGIN, &mut e.margin, 0.0..=30.0, 1, " mm");
+        }
         slider(ui, text::WOBBLE, &mut e.wobble, 0.0..=3.0, 2, " mm");
         if e.wobble > 0.0 {
             slider(
@@ -945,15 +1093,21 @@ fn effects(ui: &mut Ui, e: &mut Effects) {
 }
 
 fn method(app: &mut Studio, ui: &mut Ui) {
-    let count = app.selected_layer().map(|l| l.lines.len());
-    let Some(count) = count else {
+    let ids = app.selection();
+    let Some(lead) = app.lead(|_| true) else {
         return;
     };
-    let mut changed = false;
     let mut underlay = app.show_image;
+    areas(app, ui);
     presets(app, ui);
-    if let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) {
-        let before = (image.method, image.smooth, image.fit, image.effects);
+    let second = app.second_area;
+    if let Some(id) = app.lead(|l| l.image.is_some())
+        && let Some(image) = app.layer_mut(id).and_then(|l| l.image.as_mut())
+    {
+        if second {
+            image.swap_methods();
+        }
+        let before = (image.method, image.smooth, image.fit);
         section(ui, text::METHOD, |ui| {
             if let Some(m) = gallery(ui, &image.method) {
                 image.method = m;
@@ -1120,13 +1274,54 @@ fn method(app: &mut Studio, ui: &mut Ui) {
             }
             check(ui, &mut underlay, text::SHOW_IMAGE);
         });
-        effects(ui, &mut image.effects);
-        changed = (image.method, image.smooth, image.fit, image.effects) != before;
+        let now = (image.method, image.smooth, image.fit);
+        if second {
+            image.swap_methods();
+        }
+        if now != before {
+            app.follow(id, |l| {
+                let image = l.image.as_mut();
+                let Some(image) = image.filter(|i| !second || i.second.is_some()) else {
+                    return;
+                };
+                in_area(image, second, |i| {
+                    if now.0 != before.0 {
+                        i.method = now.0;
+                    }
+                    if now.1 != before.1 {
+                        i.smooth = now.1;
+                    }
+                    if now.2 != before.2 {
+                        i.fit = now.2;
+                    }
+                });
+            });
+            app.touch();
+        }
     }
     app.show_image = underlay;
-    if changed {
-        app.touch();
+    if let Some(l) = app.layer_mut(lead) {
+        let tones = l.image.is_some();
+        let e = effects_of(l);
+        let before = *e;
+        effects(ui, e, tones);
+        let now = *e;
+        if now != before {
+            app.follow(lead, |l| {
+                // Die Farben einer Zeichnung teilen sich einen Rahmen.
+                let part = l.source.as_ref().is_some_and(|s| s.whole.is_some());
+                let e = effects_of(l);
+                if now.frame != before.frame && !(now.frame && part) {
+                    e.frame = now.frame;
+                }
+                copy_changed!(e, now, before; dark_from dark_to contours contour_levels crop
+                    margin wobble wobble_length dash gap);
+            });
+            app.touch();
+        }
     }
+    let chosen = app.project.layers.iter().filter(|l| ids.contains(&l.id));
+    let count: usize = chosen.map(|l| l.lines.len()).sum();
     section(ui, text::RESULT, |ui| {
         row(ui, text::LINES, |ui| ui.label(count.to_string()));
     });
@@ -1149,6 +1344,11 @@ fn layer_pen(app: &mut Studio, ui: &mut Ui) {
         .collect();
     let mut split = false;
     let mut changed = false;
+    let ids = app.selection();
+    let mut chosen = app.project.layers.iter().filter(|l| ids.contains(&l.id));
+    let first = chosen.next().map(|l| l.pen);
+    let mixed = chosen.any(|l| Some(l.pen) != first);
+    let mut pen = None;
     if let Some(l) = app.selected_layer() {
         let can_split = options.len() > 1 && l.image.as_ref().is_some_and(|i| i.split.is_none());
         section(ui, text::PEN, |ui| {
@@ -1156,10 +1356,17 @@ fn layer_pen(app: &mut Studio, ui: &mut Ui) {
                 let current = options.iter().find(|o| o.0 == l.pen);
                 egui::ComboBox::from_id_salt("pen")
                     .width(ui.available_width())
-                    .selected_text(current.map_or("", |o| &o.1))
+                    .selected_text(match current {
+                        _ if mixed => text::MIXED,
+                        Some(o) => &o.1,
+                        None => "",
+                    })
                     .show_ui(ui, |ui| {
                         for (id, name) in &options {
-                            changed |= ui.selectable_value(&mut l.pen, *id, name).changed();
+                            let on = !mixed && l.pen == *id;
+                            if ui.selectable_label(on, name).clicked() {
+                                (l.pen, pen) = (*id, Some((l.id, *id)));
+                            }
                         }
                     });
             });
@@ -1167,6 +1374,10 @@ fn layer_pen(app: &mut Studio, ui: &mut Ui) {
                 split = wide_button(ui, text::SPLIT, false, true).clicked();
             }
         });
+    }
+    if let Some((lead, pen)) = pen {
+        app.follow(lead, |l| l.pen = pen);
+        changed = true;
     }
     if split
         && let Some(id) = app.selected
@@ -1253,6 +1464,66 @@ fn pens(app: &mut Studio, ui: &mut Ui) {
     });
     if changed {
         app.touch();
+    }
+}
+
+/// Stifte, die in jedem Projekt bereitstehen
+fn library(app: &mut Studio, ui: &mut Ui) {
+    let id = app.selected_pen;
+    let Some(pen) = app.project.pens.iter_mut().find(|p| Some(p.id) == id) else {
+        return;
+    };
+    let general = text::PEN_KINDS.map(|(name, width, speed)| PenKind {
+        name: name.into(),
+        width,
+        speed,
+        color: None,
+        ..Pen::default().kind()
+    });
+    let own = app.library.len();
+    let list: Vec<&PenKind> = app.library.iter().chain(&general).collect();
+    let current = list.iter().position(|k| pen.with(k) == *pen);
+    let mine = current.filter(|i| *i < own);
+    let (mut choose, mut add, mut remove) = (None, false, false);
+    section(ui, text::LIBRARY, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.name_inputs(text::LIBRARY, |ui| {
+                egui::ComboBox::from_id_salt("library")
+                    .width(ui.available_width() - 46.0)
+                    .selected_text(current.map_or(text::PRESET_OWN, |i| &list[i].name))
+                    .show_ui(ui, |ui| {
+                        for (i, k) in list.iter().enumerate() {
+                            if i == own && own > 0 {
+                                ui.separator();
+                            }
+                            if ui.selectable_label(current == Some(i), &k.name).clicked() {
+                                choose = Some(i);
+                            }
+                        }
+                    });
+            });
+            ui.add_enabled_ui(mine.is_none(), |ui| {
+                add = icon(ui, Icon::Plus, text::LIBRARY_ADD).clicked();
+            });
+            ui.add_enabled_ui(mine.is_some(), |ui| {
+                remove = icon(ui, Icon::Trash, text::LIBRARY_REMOVE).clicked();
+            });
+        });
+    });
+    if let Some(i) = choose {
+        *pen = pen.with(list[i]);
+        app.touch();
+    } else if add {
+        // Gleicher Name heißt derselbe Stift mit neuen Werten.
+        let kind = pen.kind();
+        app.library.retain(|k| k.name != kind.name);
+        app.library.push(kind);
+        app.library.sort_by_key(|k| k.name.to_lowercase());
+        app.store_library();
+    } else if let Some(i) = mine.filter(|_| remove) {
+        app.library.remove(i);
+        app.store_library();
     }
 }
 

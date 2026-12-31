@@ -12,3 +12,5 @@ rayon.workspace = true
 base64.workspace = true
 image.workspace = true
 usvg = "0.51"
+rten = "0.28"
+rten-tensor = "0.28"

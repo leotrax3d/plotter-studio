@@ -1,7 +1,9 @@
 //! SVG-Import: löst Gruppen und Transformationen auf und macht Kurven zu Linienzügen.
 
+use crate::cover::{Cover, visible};
 use crate::fill::Area;
 use crate::geom::{Point, Polyline, Rect, bounds, pt};
+use rayon::prelude::*;
 use std::sync::Arc;
 use usvg::tiny_skia_path::PathSegment;
 
@@ -25,6 +27,8 @@ pub enum SvgNote {
 pub struct ColorGroup {
     pub color: [u8; 3],
     pub lines: Vec<Polyline>,
+    /// Dieselben Linien ohne das, was spätere Flächen verdecken. `None`, wenn nichts verdeckt ist.
+    pub visible: Option<Vec<Polyline>>,
     /// Gefüllte Flächen dieser Farbe und was sie verdeckt, in Malreihenfolge
     pub areas: Vec<Area>,
 }
@@ -38,7 +42,11 @@ pub struct SvgImport {
     pub notes: Vec<SvgNote>,
 }
 
-/// `tolerance` ist die größte erlaubte Abweichung der Linienzüge von der Kurve in mm.
+/// Größer wird keine Zeichnung. Bis dahin bleiben auch vergrößerte Kurven rund.
+const LARGEST: f64 = 250.0;
+
+/// `tolerance` ist die größte erlaubte Abweichung der Linienzüge von der Kurve in mm. Kleine
+/// Grafiken werden genauer gelesen, damit sie sich aufs ganze Bett vergrößern lassen.
 pub fn import(data: &[u8], tolerance: f64) -> Result<SvgImport, SvgError> {
     // Systemschriften werden erst geladen, wenn das SVG Text enthält.
     let fonts = usvg::FontdbResolver::new(|| {
@@ -60,9 +68,15 @@ pub fn import(data: &[u8], tolerance: f64) -> Result<SvgImport, SvgError> {
         height: f64::from(size.height()) * MM_PER_PX,
         ..SvgImport::default()
     };
-    let mut fills = Vec::new();
-    walk(tree.root(), &mut out, &mut fills, tolerance.max(0.001));
-    assign_fills(&mut out, &fills);
+    let side = out.width.max(out.height);
+    let mut reader = Reader {
+        fills: Vec::new(),
+        after: Vec::new(),
+        tol: tolerance.max(0.001) * (side / LARGEST).clamp(1e-4, 1.0),
+    };
+    walk(tree.root(), &mut out, &mut reader, false);
+    hide_covered(&mut out, &reader, (side * 5e-4).min(0.05));
+    assign_fills(&mut out, &reader.fills);
     // Weiß auf Papier sieht man nicht. Nur eine rein weiße Grafik behält ihre Linien.
     if out.groups.iter().any(|g| !is_white(g.color)) {
         out.groups.retain(|g| !is_white(g.color));
@@ -82,6 +96,44 @@ struct Painted {
     bounds: Rect,
 }
 
+struct Reader {
+    fills: Vec<Painted>,
+    /// Je Gruppe und Linie: so viele Flächen lagen schon darunter
+    after: Vec<Vec<usize>>,
+    tol: f64,
+}
+
+fn hide_covered(out: &mut SvgImport, reader: &Reader, edge: f64) {
+    let covers: Vec<Option<Cover>> = reader
+        .fills
+        .par_iter()
+        .map(|f| f.opaque.then(|| Cover::new(&f.rings, f.even_odd, f.bounds)))
+        .collect();
+    for (g, after) in out.groups.iter_mut().zip(&reader.after) {
+        let parts: Vec<Option<Vec<Polyline>>> = g
+            .lines
+            .par_iter()
+            .zip(after)
+            .map(|(line, &from)| {
+                let r = Rect::around(line.iter().copied())?;
+                let above = covers[from..].iter().flatten();
+                let above: Vec<&Cover> = above.filter(|c| overlap(&r, &c.bounds)).collect();
+                let left = (!above.is_empty()).then(|| visible(line, &above, edge))?;
+                (left.len() != 1 || left[0] != *line).then_some(left)
+            })
+            .collect();
+        if parts.iter().any(Option::is_some) {
+            let both = parts.into_iter().zip(&g.lines);
+            let kept = both.flat_map(|(p, l)| p.unwrap_or_else(|| vec![l.clone()]));
+            g.visible = Some(kept.collect());
+        }
+    }
+}
+
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y
+}
+
 /// Fast Weißes gilt als Papier. Es verdeckt, wird aber nicht gezeichnet.
 fn is_white(c: [u8; 3]) -> bool {
     c.iter().all(|&v| v > 242)
@@ -95,6 +147,7 @@ fn assign_fills(out: &mut SvgImport, fills: &[Painted]) {
             out.groups.push(ColorGroup {
                 color: f.color,
                 lines: Vec::new(),
+                visible: None,
                 areas: Vec::new(),
             });
         }
@@ -129,16 +182,18 @@ fn note(out: &mut SvgImport, n: SvgNote) {
     }
 }
 
-fn walk(group: &usvg::Group, out: &mut SvgImport, fills: &mut Vec<Painted>, tol: f64) {
-    if group.clip_path().is_some() || group.mask().is_some() {
+/// In einer beschnittenen Gruppe ist unklar, was eine Fläche wirklich verdeckt.
+fn walk(group: &usvg::Group, out: &mut SvgImport, reader: &mut Reader, clipped: bool) {
+    let clipped = clipped || group.clip_path().is_some() || group.mask().is_some();
+    if clipped {
         note(out, SvgNote::ClipIgnored);
     }
     for node in group.children() {
         match node {
-            usvg::Node::Group(g) => walk(g, out, fills, tol),
-            usvg::Node::Text(t) => walk(t.flattened(), out, fills, tol),
+            usvg::Node::Group(g) => walk(g, out, reader, clipped),
+            usvg::Node::Text(t) => walk(t.flattened(), out, reader, clipped),
             usvg::Node::Image(_) => note(out, SvgNote::ImagesSkipped),
-            usvg::Node::Path(p) if p.is_visible() => path(p, out, fills, tol),
+            usvg::Node::Path(p) if p.is_visible() => path(p, out, reader, clipped),
             usvg::Node::Path(_) => {}
         }
     }
@@ -155,7 +210,8 @@ fn paint_color(paint: &usvg::Paint) -> [u8; 3] {
     c.map_or([0, 0, 0], |c| [c.red, c.green, c.blue])
 }
 
-fn path(p: &usvg::Path, out: &mut SvgImport, fills: &mut Vec<Painted>, tol: f64) {
+fn path(p: &usvg::Path, out: &mut SvgImport, reader: &mut Reader, clipped: bool) {
+    let tol = reader.tol;
     // Flächen ohne Strich werden als Umriss gezeichnet.
     let Some(paint) = p
         .stroke()
@@ -219,22 +275,28 @@ fn path(p: &usvg::Path, out: &mut SvgImport, fills: &mut Vec<Painted>, tol: f64)
         return;
     }
     if let (Some(f), Some(b)) = (p.fill(), bounds(&lines)) {
-        fills.push(Painted {
+        reader.fills.push(Painted {
             color: paint_color(f.paint()),
             rings: Arc::new(lines.clone()),
             even_odd: f.rule() == usvg::FillRule::EvenOdd,
-            opaque: f.opacity().get() > 0.5,
+            opaque: f.opacity().get() > 0.5 && !clipped,
             bounds: b,
         });
     }
-    match out.groups.iter_mut().find(|g| g.color == color) {
-        Some(g) => g.lines.append(&mut lines),
-        None => out.groups.push(ColorGroup {
+    let at = out.groups.iter().position(|g| g.color == color);
+    let at = at.unwrap_or_else(|| {
+        out.groups.push(ColorGroup {
             color,
-            lines,
+            lines: Vec::new(),
+            visible: None,
             areas: Vec::new(),
-        }),
-    }
+        });
+        reader.after.push(Vec::new());
+        out.groups.len() - 1
+    });
+    // Die eigene Fläche liegt unter dem eigenen Strich.
+    reader.after[at].extend(lines.iter().map(|_| reader.fills.len()));
+    out.groups[at].lines.append(&mut lines);
 }
 
 /// Zerlegt eine kubische Bézierkurve so fein, dass die Sehnen höchstens `tol` abweichen.

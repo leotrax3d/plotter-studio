@@ -17,8 +17,9 @@ pub struct Area {
 pub struct Fill {
     /// In Malreihenfolge, unten zuerst
     pub areas: Arc<Vec<Area>>,
-    /// Linien ohne Schraffur
-    pub outline: Arc<Vec<Polyline>>,
+    /// Umrisse aus älteren Projektdateien. Heute stehen sie in der Ebene.
+    #[serde(default, skip_serializing)]
+    pub(crate) outline: Arc<Vec<Polyline>>,
     pub on: bool,
     pub show_outline: bool,
     /// Linienabstand auf dem Papier in mm
@@ -30,19 +31,16 @@ pub struct Fill {
     /// Grad
     pub angle: f64,
     pub cross: bool,
-    /// Stand, zu dem die Linien der Ebene gehören
-    #[serde(skip)]
-    pub(crate) built: Option<Key>,
 }
 
-/// Alles, wovon die Schraffur abhängt, samt Maßstab der Ebene
-pub(crate) type Key = (bool, bool, f64, f64, bool, f64);
+/// Alles, wovon die Schraffur abhängt
+pub(crate) type Key = (bool, bool, f64, f64, bool);
 
 impl Fill {
-    pub fn new(areas: Vec<Area>, outline: Vec<Polyline>, density: f64) -> Self {
+    pub fn new(areas: Vec<Area>, density: f64) -> Self {
         Self {
             areas: Arc::new(areas),
-            outline: Arc::new(outline),
+            outline: Arc::default(),
             on: true,
             show_outline: true,
             spacing: 0.6,
@@ -50,25 +48,23 @@ impl Fill {
             density: density.clamp(0.1, 1.0),
             angle: 45.0,
             cross: false,
-            built: None,
         }
     }
 
-    pub(crate) fn key(&self, scale: f64) -> Key {
+    pub(crate) fn key(&self) -> Key {
         (
             self.on,
             self.show_outline,
             self.spacing,
             self.angle,
             self.cross,
-            scale,
         )
     }
 
     /// Gleiche Einstellungen und Flächen?
     pub fn same(&self, o: &Self) -> bool {
         Arc::ptr_eq(&self.areas, &o.areas)
-            && self.key(1.0) == o.key(1.0)
+            && self.key() == o.key()
             && (self.fit, self.density) == (o.fit, o.density)
     }
 
@@ -78,12 +74,9 @@ impl Fill {
         own.flat_map(|a| a.rings.iter()).flatten()
     }
 
-    /// Linien in Objektkoordinaten. `scale` ist die spätere Vergrößerung.
+    /// Schraffur in Objektkoordinaten. `scale` ist die spätere Vergrößerung.
     pub(crate) fn lines(&self, scale: f64) -> Vec<Polyline> {
         let mut out = Vec::new();
-        if self.show_outline || !self.on {
-            out.extend(self.outline.iter().cloned());
-        }
         if self.on {
             let spacing = self.spacing.max(0.1) / scale.max(1e-6);
             hatch(&mut out, &self.areas, spacing, self.angle);

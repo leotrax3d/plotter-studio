@@ -58,7 +58,11 @@ pub(crate) struct Scatter {
 const MOST: f64 = 120_000.0;
 
 impl Scatter {
+    /// Heller als Weiß heißt ausgeblendet, dort hilft auch `light` nicht.
     fn weight(&self, dark: f64) -> f64 {
+        if dark < 0.0 {
+            return 0.0;
+        }
         let d = dark.max(self.light);
         match self.square {
             _ if d < 0.02 => 0.0,
@@ -104,7 +108,7 @@ pub(crate) fn scatter(
             let y = ((i / nx) as f64 + 0.5) * step - half.y;
             (pt(x, y), s.weight(f.darkness(pt(x, y))))
         })
-        .filter(|s| s.1 > 0.0)
+        .filter(|(q, w)| *w > 0.0 && q.x <= half.x && q.y <= half.y)
         .collect();
     if samples.is_empty() {
         return Ok(Vec::new());

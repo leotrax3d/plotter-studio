@@ -226,6 +226,36 @@ pub const BRUSHES: [(Brush, &str); 3] = [
     (Brush::Dense, "Dichter"),
     (Brush::Restore, "Radieren"),
 ];
+pub const BRUSH_AREAS: [(Brush, &str); 2] =
+    [(Brush::First, "Bereich 1"), (Brush::Second, "Bereich 2")];
+pub const AREAS_SECTION: &str = "Bereiche";
+pub const SECOND: &str = "Zweites Verfahren";
+pub const AREAS: [(bool, &str); 2] = [(false, "Bereich 1"), (true, "Bereich 2")];
+pub const AREA_FROM_BACKGROUND: &str = "Hintergrund als Bereich 2";
+pub const PORTRAIT: &str = "Porträt";
+pub const HIDE_BACKGROUND: &str = "Hintergrund entfernen";
+pub const FOCUS: &str = "Gesicht";
+pub const NO_SUBJECT: &str = "Kein Motiv erkannt. Der Pinsel blendet den Hintergrund von Hand aus.";
+pub const NO_SUBJECT_AREA: &str = "Kein Motiv erkannt. Bereich 2 lässt sich mit dem Pinsel malen.";
+pub const NO_FACE: &str = "Kein Gesicht erkannt.";
+pub const LIBRARY: &str = "Bibliothek";
+pub const LIBRARY_ADD: &str = "In die Bibliothek";
+pub const LIBRARY_REMOVE: &str = "Aus der Bibliothek löschen";
+pub const LIBRARY_FILE: &str = "Die Stiftbibliothek";
+/// Allgemeine Sorten: Name, Strichbreite in mm, Tempo in mm/s
+pub const PEN_KINDS: [(&str, f64, f64); 8] = [
+    ("Fineliner 0,1", 0.1, 30.0),
+    ("Fineliner 0,2", 0.2, 35.0),
+    ("Fineliner 0,3", 0.3, 40.0),
+    ("Fineliner 0,5", 0.5, 40.0),
+    ("Gelstift 0,4", 0.4, 30.0),
+    ("Kugelschreiber", 0.4, 40.0),
+    ("Filzstift 1,0", 1.0, 40.0),
+    ("Pinselstift", 1.5, 25.0),
+];
+pub const COVERED: &str = "Verdecktes ausblenden";
+pub const FRAME_MARGIN: &str = "Rahmenabstand";
+pub const MIXED: &str = "Verschieden";
 pub const BRUSH_CLEAR: &str = "Alles zurücksetzen";
 pub const FIT_PEN: &str = "An Stift anpassen";
 pub const FILL: &str = "Flächen";
@@ -602,6 +632,10 @@ pub fn svg_error(name: &str, e: &SvgError) -> String {
             )
         }
     }
+}
+
+pub fn portrait_failed(e: &str) -> String {
+    format!("Die Bilderkennung ist fehlgeschlagen ({e}).")
 }
 
 pub fn svg_note(n: SvgNote) -> &'static str {

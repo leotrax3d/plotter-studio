@@ -1,9 +1,8 @@
 //! Druckerprofile, Projekte und automatische Sicherung als Dateien.
 
 use crate::doc::Project;
-use crate::method::Preset;
 use crate::profile::Profile;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,8 +36,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Eigene Vorlagen für Verfahren. Fehlt die Datei, gibt es noch keine.
-pub fn load_presets(path: &Path) -> Result<Vec<Preset>, LoadError> {
+/// Eigene Vorlagen oder Stifte. Fehlt die Datei, gibt es noch keine.
+pub fn load_list<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, LoadError> {
     match std::fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).map_err(|e| LoadError::Format(e.to_string())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -46,8 +45,8 @@ pub fn load_presets(path: &Path) -> Result<Vec<Preset>, LoadError> {
     }
 }
 
-pub fn save_presets(path: &Path, presets: &[Preset]) -> io::Result<()> {
-    write_atomic(path, &serde_json::to_vec_pretty(presets)?)
+pub fn save_list<T: Serialize>(path: &Path, list: &[T]) -> io::Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(list)?)
 }
 
 pub fn save_profile(path: &Path, profile: &Profile) -> io::Result<()> {

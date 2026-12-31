@@ -5,6 +5,7 @@ use plotter_core::doc::{Layer, Pen, PenJob, Project};
 use plotter_core::gcode::{emit::format_duration, export_optimized};
 use plotter_core::geom::{Rect, length};
 use plotter_core::method::*;
+use plotter_core::portrait;
 use plotter_core::profile::Profile;
 use plotter_core::raster::Picture;
 use std::fmt::Write;
@@ -12,7 +13,9 @@ use std::fmt::Write;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output, kind, width, rest @ ..] = args.as_slice() else {
-        return Err("Aufruf: render BILD AUSGABE.svg VERFAHREN STRICHBREITE [roh]".into());
+        return Err(
+            "Aufruf: render BILD AUSGABE.svg VERFAHREN STRICHBREITE [roh] [frei] [gesicht]".into(),
+        );
     };
     let picture = Picture::decode(&std::fs::read(input)?).map_err(|e| format!("{e:?}"))?;
     let sheet = Rect::new(0.0, 0.0, 210.0, 148.0);
@@ -46,6 +49,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     source.smooth.on = !rest.contains(&"roh".to_string());
     let width: f64 = width.parse()?;
+    if rest.contains(&"frei".to_string())
+        && let Some(m) = portrait::subject(&source.picture).map_err(|e| e.0)?
+    {
+        source.hide_background(&m);
+    }
+    if rest.contains(&"gesicht".to_string()) {
+        let found = portrait::faces(&source.picture).map_err(|e| e.0)?;
+        (source.focus, source.faces) = (1.0, Some(found.into()));
+    }
     source.method.fit_pen(width);
     let start = std::time::Instant::now();
     let done = source

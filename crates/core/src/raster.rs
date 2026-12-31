@@ -115,6 +115,54 @@ pub enum Brush {
     Hide,
     Dense,
     Restore,
+    /// Gibt eine Stelle dem ersten oder zweiten Verfahren
+    First,
+    Second,
+}
+
+/// Lage eines Gesichts in Bildpunkten des unbearbeiteten Bilds
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Face {
+    pub eyes: [[f64; 2]; 2],
+    pub nose: [f64; 2],
+    pub mouth: [[f64; 2]; 2],
+}
+
+impl Face {
+    /// Größe als Abstand von Auge zu Auge, im Profil von Auge zu Mund
+    pub fn size(&self) -> f64 {
+        let d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let middle = |p: [[f64; 2]; 2]| [0, 1].map(|i| (p[0][i] + p[1][i]) / 2.0);
+        let down = d(middle(self.eyes), middle(self.mouth));
+        d(self.eyes[0], self.eyes[1]).max(down * 0.8)
+    }
+
+    /// 1 auf Augen und Mund, etwas weniger an der Nase, weich auslaufend auf 0
+    fn weight(&self, p: [f64; 2]) -> f64 {
+        let s = self.size();
+        // Quer zum Gesicht, von Auge zu Auge
+        let (dx, dy) = (
+            self.eyes[1][0] - self.eyes[0][0],
+            self.eyes[1][1] - self.eyes[0][1],
+        );
+        let n = dx.hypot(dy).max(1e-9);
+        let (c, w) = (dx / n, dy / n);
+        let spot = |at: [f64; 2], rx: f64, ry: f64| {
+            let (x, y) = (p[0] - at[0], p[1] - at[1]);
+            let r = ((x * c + y * w) / rx).hypot((y * c - x * w) / ry);
+            let t = ((1.5 - r) / 0.8).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let [a, b] = self.mouth;
+        let lips = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        let wide = (a[0] - b[0]).hypot(a[1] - b[1]).max(0.4 * s);
+        let eyes = self.eyes.map(|e| spot(e, 0.4 * s, 0.26 * s));
+        let mouth = spot(lips, 0.65 * wide, 0.24 * s);
+        eyes[0]
+            .max(eyes[1])
+            .max(mouth)
+            .max(0.5 * spot(self.nose, 0.28 * s, 0.2 * s))
+    }
 }
 
 impl Mask {
@@ -144,8 +192,8 @@ impl Mask {
     /// Malt entlang eines Wegs. Punkte liegen zwischen 0 und 1, `radius` gilt in Maskenpunkten.
     pub fn paint(&mut self, path: &[(f64, f64)], radius: f64, brush: Brush) {
         let value = match brush {
-            Brush::Hide => 0,
-            Brush::Dense => 255,
+            Brush::Hide | Brush::First => 0,
+            Brush::Dense | Brush::Second => 255,
             Brush::Restore => Self::NEUTRAL,
         };
         let (w, h) = (self.width as f64, self.height as f64);
@@ -166,6 +214,38 @@ impl Mask {
                 }
             }
         }
+    }
+
+    /// Dieselbe Maske mit einem Wert überall
+    pub fn filled(p: &Picture, value: u8) -> Self {
+        let mut m = Self::new(p);
+        m.data.fill(value);
+        m
+    }
+
+    /// Blendet alles aus, was in `subject` 0 ist.
+    pub fn hide_outside(&mut self, subject: &Mask) {
+        let (w, h) = (self.width, self.height);
+        for (i, v) in self.data.iter_mut().enumerate() {
+            let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+            if subject.at(x / w as f64, y / h as f64) == 0 {
+                *v = 0;
+            }
+        }
+    }
+
+    pub fn inverted(mut self) -> Self {
+        self.data.iter_mut().for_each(|v| *v = 255 - *v);
+        self
+    }
+
+    /// Die Werte über dem bearbeiteten Bild
+    pub fn project(&self, p: &Picture, a: &Adjust) -> Gray {
+        let (w, h) = output_size(p, a);
+        Gray::new(w, h, |x, y| {
+            let (u, v) = to_source(p, a, x as f64 + 0.5, y as f64 + 0.5);
+            f32::from(self.at(u, v))
+        })
     }
 
     /// Wert an einer Stelle zwischen 0 und 1
@@ -281,7 +361,7 @@ impl Adjust {
             background: 1.0,
             ..*self
         };
-        let done = process(p, &neutral, None, mask);
+        let done = process(p, &neutral, None, mask, None);
         let (g, keep) = (done.full.unwrap_or(done.gray), done.keep);
         let visible = |i: &usize| keep.as_ref().is_none_or(|k| k.data[*i] > 0.5);
         let part = |v: &[f32], share: f32| v[((v.len() - 1) as f32 * share) as usize];
@@ -436,6 +516,23 @@ fn box_blur(line: &mut [f32], r: usize) {
     }
 }
 
+/// Verstärkt den Kontrast zur Umgebung, wo das Gesicht am meisten erzählt.
+fn bring_out(g: &mut Gray, face: &Face, amount: f32, source: impl Fn(f64, f64) -> [f64; 2]) {
+    let size = face.size() as f32;
+    let (mut fine, mut wide) = (g.clone(), g.clone());
+    fine.blur((size * 0.07).max(1.0));
+    wide.blur((size * 0.45).max(2.0));
+    for (i, v) in g.data.iter_mut().enumerate() {
+        let (x, y) = ((i % fine.width) as f64 + 0.5, (i / fine.width) as f64 + 0.5);
+        let w = face.weight(source(x, y)) as f32 * amount;
+        if w > 0.0 {
+            let (detail, shape) = (*v - fine.data[i], fine.data[i] - wide.data[i]);
+            // Etwas dunkler heißt dichtere Linien, und nur die können Feines zeigen.
+            *v = (*v * (1.0 - 0.3 * w) + w * (1.5 * detail + 1.6 * shape)).clamp(0.0, 1.0);
+        }
+    }
+}
+
 pub struct Processed {
     /// Ausgeblendetes ist weiß.
     pub gray: Gray,
@@ -487,7 +584,14 @@ pub fn to_source(p: &Picture, a: &Adjust, x: f64, y: f64) -> (f64, f64) {
     )
 }
 
-pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>, mask: Option<&Mask>) -> Processed {
+/// `focus` arbeitet Augen, Nase und Mund heraus, 0 lässt alles, 1 ist kräftig.
+pub fn process(
+    p: &Picture,
+    a: &Adjust,
+    split: Option<&Split>,
+    mask: Option<&Mask>,
+    focus: Option<(&[Face], f32)>,
+) -> Processed {
     let (x0, y0, w, h) = crop_rect(p, a);
     let (ow, oh) = output_size(p, a);
     let mut g = Gray::new(ow, oh, |x, y| {
@@ -528,12 +632,16 @@ pub fn process(p: &Picture, a: &Adjust, split: Option<&Split>, mask: Option<&Mas
             *v = 1.0;
         }
     }
-    let painted = mask.map(|m| {
-        Gray::new(ow, oh, |x, y| {
-            let (u, v) = to_source(p, a, x as f64 + 0.5, y as f64 + 0.5);
-            f32::from(m.at(u, v))
-        })
-    });
+    for (face, amount) in focus
+        .into_iter()
+        .flat_map(|(f, k)| f.iter().map(move |f| (f, k)))
+    {
+        bring_out(&mut g, face, amount, |x, y| {
+            let (u, v) = to_source(p, a, x, y);
+            [u * p.width as f64, v * p.height as f64]
+        });
+    }
+    let painted = mask.map(|m| m.project(p, a));
     if let Some(m) = &painted {
         for (v, &m) in g.data.iter_mut().zip(&m.data) {
             *v *= 1.0 - 0.65 * ((m - 128.0) / 127.0).max(0.0);
@@ -584,7 +692,7 @@ mod tests {
     }
 
     fn values(a: Adjust) -> (usize, Vec<u8>) {
-        let g = process(&picture(), &a, None, None).gray;
+        let g = process(&picture(), &a, None, None, None).gray;
         let v = g.data.iter().map(|v| (v * 255.0).round() as u8).collect();
         (g.width, v)
     }
@@ -661,7 +769,7 @@ mod tests {
         };
         a.auto_tones(&p, None);
         assert!(a.flip_v);
-        let g = process(&p, &a, None, None).gray;
+        let g = process(&p, &a, None, None, None).gray;
         assert!(g.at(5, 5) == 1.0 && g.at(95, 50) == 1.0);
         assert!(g.at(32, 50) < 0.25 && g.at(68, 50) > 0.5, "{a:?}");
     }

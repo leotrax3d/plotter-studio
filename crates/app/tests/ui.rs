@@ -817,3 +817,224 @@ fn andruck_mit_der_maus_ziehen() {
     settle(&mut h);
     assert_eq!(h.state().project.pens[1].press, Some(0.0));
 }
+
+const MONA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/mona.jpg");
+
+fn with_mona() -> Harness<'static, Studio> {
+    let mut h = app();
+    h.event(egui::Event::Paste(MONA.into()));
+    settle(&mut h);
+    assert_eq!(h.state().project.layers.len(), 1);
+    h
+}
+
+#[test]
+fn portraet_freistellen_und_betonen() {
+    let mut h = with_mona();
+    h.get_by_label(text::HIDE_BACKGROUND).click();
+    settle(&mut h);
+    let image = |h: &Harness<'_, Studio>| h.state().project.layers[0].image.clone().unwrap();
+    assert!(image(&h).mask.is_some_and(|m| m.hides()));
+    let plain = h.state().project.layers[0].lines.clone();
+    h.state_mut().project.layers[0]
+        .image
+        .as_mut()
+        .unwrap()
+        .focus = 0.8;
+    h.state_mut().touch();
+    settle(&mut h);
+    assert_eq!(image(&h).faces.unwrap().len(), 1);
+    assert_ne!(h.state().project.layers[0].lines, plain);
+    // Die Gesichtssuche ist kein eigener Schritt im Verlauf.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert_eq!(image(&h).focus, 0.0);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert!(image(&h).mask.is_none());
+
+    // Ohne Motiv gibt es eine Meldung und keine Änderung.
+    let mut h = app();
+    let blank = egui::ColorImage::filled([80, 60], egui::Color32::from_gray(200));
+    h.event(egui::Event::PasteImage(blank.into()));
+    settle(&mut h);
+    h.get_by_label(text::HIDE_BACKGROUND).click();
+    settle(&mut h);
+    assert_eq!(h.state().notice.as_ref().unwrap().text, text::NO_SUBJECT);
+    assert!(
+        h.state().project.layers[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .mask
+            .is_none()
+    );
+}
+
+#[test]
+fn zweites_verfahren_im_hintergrund() {
+    use plotter_core::method::Method;
+    let mut h = with_mona();
+    h.state_mut().set_stage(Stage::Lines);
+    settle(&mut h);
+    h.get_by_label(text::SECOND).click();
+    settle(&mut h);
+    let image = |h: &Harness<'_, Studio>| h.state().project.layers[0].image.clone().unwrap();
+    // Der Hintergrund ist gleich als zweiter Bereich gesetzt und wird bearbeitet.
+    let share = image(&h).second.unwrap().mask;
+    let on = share.data.iter().filter(|v| **v > 127).count() as f64 / share.data.len() as f64;
+    assert!((0.2..0.8).contains(&on), "{on}");
+    let first = image(&h).method;
+    h.get_by_label("Spirale").click();
+    settle(&mut h);
+    assert!(matches!(
+        image(&h).second.unwrap().method,
+        Method::Spiral(_)
+    ));
+    assert_eq!(image(&h).method, first);
+    h.get_by_label("Bereich 1").click();
+    settle(&mut h);
+    h.get_by_label("Netz").click();
+    settle(&mut h);
+    assert!(matches!(image(&h).method, Method::Mesh(_)));
+    assert!(matches!(
+        image(&h).second.unwrap().method,
+        Method::Spiral(_)
+    ));
+    assert!(!h.state().current_export().unwrap().report.blocked());
+    // Der Pinsel verschiebt die Grenze.
+    h.key_press(Key::P);
+    h.step();
+    h.state_mut().brush = plotter_core::raster::Brush::Second;
+    h.state_mut().brush_size = 30.0;
+    drag(&mut h, &[(640.0, 430.0), (660.0, 440.0)]);
+    assert_ne!(image(&h).second.unwrap().mask, share);
+    h.get_by_label(text::SECOND).click();
+    settle(&mut h);
+    assert!(image(&h).second.is_none());
+}
+
+#[test]
+fn einstellungen_fuer_die_ganze_auswahl() {
+    let mut h = app();
+    h.event(egui::Event::Paste(LOGO.into()));
+    settle(&mut h);
+    let count = h.state().selection().len();
+    assert!(count > 1);
+    let layers = &mut h.state_mut().project.layers;
+    layers[0].fill.as_mut().unwrap().density = 0.4;
+    h.state_mut().touch();
+    settle(&mut h);
+    h.get_by_label(text::CROSS).click();
+    h.step();
+    h.get_by_label(text::FRAME).click();
+    settle(&mut h);
+    let s = h.state();
+    let density: Vec<f64> = s
+        .project
+        .layers
+        .iter()
+        .filter_map(|l| l.fill.as_ref())
+        .inspect(|f| assert!(f.cross))
+        .map(|f| f.density)
+        .collect();
+    // Nur das Geänderte wandert mit, die Deckung je Farbe bleibt.
+    assert!(density.windows(2).any(|w| w[0] != w[1]), "{density:?}");
+    // Alle Farben zusammen bekommen einen gemeinsamen Rahmen.
+    let framed = |h: &Harness<'_, Studio>| {
+        let all = h.state().project.layers.iter();
+        all.filter(|l| l.effects.frame).count()
+    };
+    assert_eq!(framed(&h), 1);
+    let all = s.project.layers.iter().filter_map(|l| l.placed_bounds());
+    let all = all.reduce(|a, b| a.union(&b)).unwrap();
+    let one = s.project.layers.iter().find(|l| l.effects.frame).unwrap();
+    assert!(one.placed_bounds().unwrap().contains_rect(&all, 1e-6));
+    assert!(!s.current_export().unwrap().report.blocked());
+    h.get_by_label(text::FRAME).click();
+    settle(&mut h);
+    assert_eq!(framed(&h), 0);
+    // Eine einzelne Ebene ändert nur sich.
+    let id = h.state().project.layers[0].id;
+    h.state_mut().selected = Some(id);
+    settle(&mut h);
+    h.get_by_label(text::CROSS).click();
+    settle(&mut h);
+    let on = h
+        .state()
+        .project
+        .layers
+        .iter()
+        .filter_map(|l| l.fill.as_ref());
+    assert_eq!(on.filter(|f| f.cross).count(), count - 1);
+}
+
+#[test]
+fn stiftbibliothek_ueberlebt_den_neustart() {
+    let dir = std::env::temp_dir().join(format!("plotter-stifte-{}", std::process::id()));
+    let start = || {
+        let mut h = Harness::builder()
+            .with_size([1360.0, 860.0])
+            .with_context_setup(theme::apply)
+            .build_ui_state(
+                |ui, s: &mut Studio| s.show(ui),
+                Studio::with_config(Some(dir.clone())),
+            );
+        settle(&mut h);
+        h.state_mut().set_stage(Stage::Pens);
+        h.run_steps(3);
+        h
+    };
+    let mut h = start();
+    let pen = &mut h.state_mut().project.pens[0];
+    (pen.name, pen.width, pen.press) = ("Feder".into(), 0.15, Some(0.35));
+    h.run_steps(2);
+    h.get_by_label(text::LIBRARY_ADD).click();
+    h.run_steps(3);
+    drop(h);
+    let mut h = start();
+    assert_eq!(h.state().library.len(), 1);
+    assert_eq!(h.state().project.pens[0].width, 0.5);
+    let kind = h.state().library[0].clone();
+    let pen = h.state().project.pens[0].with(&kind);
+    assert_eq!((pen.name.as_str(), pen.press), ("Feder", Some(0.35)));
+    h.state_mut().project.pens[0] = pen;
+    h.run_steps(3);
+    h.get_by_label(text::LIBRARY_REMOVE).click();
+    h.run_steps(3);
+    assert!(h.state().library.is_empty());
+    drop(h);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "braucht eine GPU"]
+fn bildschirmfotos_neues() {
+    let dir = std::path::PathBuf::from(std::env::var("SHOTS").expect("SHOTS=ordner"));
+    let shot = |h: &mut Harness<'_, Studio>, name: &str| {
+        settle(h);
+        h.render()
+            .expect("rendern")
+            .save(dir.join(name))
+            .expect("speichern");
+    };
+    let mut h = with_mona();
+    h.get_by_label(text::HIDE_BACKGROUND).click();
+    shot(&mut h, "portraet.png");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    h.state_mut().set_stage(Stage::Lines);
+    settle(&mut h);
+    h.get_by_label(text::SECOND).click();
+    settle(&mut h);
+    h.get_by_label("Spirale").click();
+    h.key_press(Key::P);
+    shot(&mut h, "zwei.png");
+    let mut h = app();
+    h.event(egui::Event::Paste(LOGO.into()));
+    settle(&mut h);
+    h.get_by_label(text::FRAME).click();
+    shot(&mut h, "vektor.png");
+    h.state_mut().set_stage(Stage::Pens);
+    shot(&mut h, "bibliothek.png");
+}

@@ -684,8 +684,8 @@ fn paint(app: &mut Studio, ui: &egui::Ui, r: &egui::Response, painter: &Painter,
     }
     let color = match app.brush {
         Brush::Hide => theme::ERROR,
-        Brush::Dense => theme::ACCENT,
-        Brush::Restore => theme::OK,
+        Brush::Dense | Brush::Second => theme::ACCENT,
+        Brush::Restore | Brush::First => theme::OK,
     };
     let radius = app.brush_size / 2.0;
     let px = (radius * map.zoom) as f32;

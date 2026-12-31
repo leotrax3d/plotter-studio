@@ -2,18 +2,19 @@
 
 use crate::calibrate::Calibration;
 use crate::canvas::{View, ZOOM_STEP};
-use crate::jobs::{Done, GcodeFile, Jobs};
+use crate::jobs::{Done, Found, GcodeFile, Jobs, Wish};
 use crate::player::Player;
 use crate::session::{Next, Session};
 use crate::{canvas, panels, player, text};
 use eframe::egui::{
     self, ColorImage, Key, KeyboardShortcut, Modifiers, TextureHandle, TextureOptions,
 };
-use plotter_core::doc::{Generated, ImageSource, Layer, Project};
+use plotter_core::doc::{Generated, ImageSource, Layer, PenKind, Project};
 use plotter_core::font::Text;
 use plotter_core::gcode::{self, Export};
 use plotter_core::geom::{Point, Polyline, Rect, pt};
 use plotter_core::method::{Control, Preset};
+use plotter_core::portrait::NetError;
 use plotter_core::profile::Profile;
 use plotter_core::raster::{Brush, Picture};
 use plotter_core::store;
@@ -99,6 +100,13 @@ pub struct Studio {
     /// Durchmesser in mm
     pub brush_size: f64,
     pub presets: Vec<Preset>,
+    /// Eigene Stifte für alle Projekte
+    pub library: Vec<PenKind>,
+    /// Die Leiste zeigt das zweite Verfahren
+    pub second_area: bool,
+    /// Gewünschte und laufende Bilderkennung
+    pub(crate) wish: Option<(u32, Wish)>,
+    looking: Vec<(u32, Wish)>,
     /// Name der Vorlage, die gerade gespeichert wird
     pub(crate) preset_name: Option<String>,
     pub view: View,
@@ -155,6 +163,10 @@ impl Default for Studio {
             brush: Brush::default(),
             brush_size: 12.0,
             presets: Vec::new(),
+            library: Vec::new(),
+            second_area: false,
+            wish: None,
+            looking: Vec::new(),
             preset_name: None,
             view: View::default(),
             panes: vec![Pane::default()],
@@ -250,9 +262,15 @@ impl Studio {
         }
         app.refresh_profiles();
         if let Some(path) = app.preset_path() {
-            match store::load_presets(&path) {
+            match store::load_list(&path) {
                 Ok(p) => app.presets = p,
                 Err(e) => app.error(text::load_error(text::PRESETS, &e)),
+            }
+        }
+        if let Some(path) = app.library_path() {
+            match store::load_list(&path) {
+                Ok(p) => app.library = p,
+                Err(e) => app.error(text::load_error(text::LIBRARY_FILE, &e)),
             }
         }
         app
@@ -266,9 +284,21 @@ impl Studio {
         Some(self.config.as_ref()?.join("verfahren.json"))
     }
 
+    fn library_path(&self) -> Option<PathBuf> {
+        Some(self.config.as_ref()?.join("stifte.json"))
+    }
+
+    pub(crate) fn store_library(&mut self) {
+        if let Some(path) = self.library_path()
+            && let Err(e) = store::save_list(&path, &self.library)
+        {
+            self.error(text::save_failed(&e.to_string()));
+        }
+    }
+
     pub(crate) fn store_presets(&mut self) {
         if let Some(path) = self.preset_path()
-            && let Err(e) = store::save_presets(&path, &self.presets)
+            && let Err(e) = store::save_list(&path, &self.presets)
         {
             self.error(text::save_failed(&e.to_string()));
         }
@@ -465,6 +495,7 @@ impl Studio {
                 r.control.cancel();
             }
         }
+        self.look(ctx);
         for l in &self.project.layers {
             let Some(image) = l.image.as_ref().filter(|_| !self.is_ready(l)) else {
                 continue;
@@ -488,6 +519,72 @@ impl Studio {
             };
             self.generating.insert(l.id, running);
         }
+    }
+
+    /// Startet die Bilderkennung, wo sie gebraucht wird.
+    fn look(&mut self, ctx: &egui::Context) {
+        let missing = self.project.layers.iter().filter_map(|l| {
+            let i = l.image.as_ref()?;
+            (i.focus > 0.0 && i.faces.is_none()).then_some((l.id, Wish::Faces))
+        });
+        let all: Vec<_> = missing.chain(self.wish.take()).collect();
+        for (id, wish) in all {
+            let layer = self.project.layers.iter().find(|l| l.id == id);
+            let Some(image) = layer.and_then(|l| l.image.as_ref()) else {
+                continue;
+            };
+            if !self.looking.contains(&(id, wish)) {
+                self.looking.push((id, wish));
+                self.jobs.portrait(ctx, id, image.picture.clone(), wish);
+            }
+        }
+    }
+
+    fn accept_portrait(
+        &mut self,
+        id: u32,
+        picture: &Arc<Picture>,
+        wish: Wish,
+        result: Result<Found, NetError>,
+    ) {
+        self.looking.retain(|l| *l != (id, wish));
+        let layer = self.project.layers.iter_mut().find(|l| l.id == id);
+        let image = layer.and_then(|l| l.image.as_mut());
+        // Inzwischen kann die Ebene weg sein oder ein anderes Bild zeigen.
+        let Some(image) = image.filter(|i| Arc::ptr_eq(&i.picture, picture)) else {
+            return;
+        };
+        let mut missing = None;
+        match result {
+            Ok(Found::Faces(f)) => {
+                missing = f.is_empty().then_some(text::NO_FACE);
+                image.faces = Some(Arc::new(f));
+            }
+            Ok(Found::Subject(None)) => {
+                missing = Some(match wish {
+                    Wish::SecondArea => text::NO_SUBJECT_AREA,
+                    _ => text::NO_SUBJECT,
+                });
+            }
+            Ok(Found::Subject(Some(m))) => match (wish, &mut image.second) {
+                (Wish::SecondArea, Some(s)) => s.mask = Arc::new(m.inverted()),
+                (Wish::SecondArea, None) => {}
+                _ => image.hide_background(&m),
+            },
+            Err(e) => {
+                // Sonst begänne die Suche nach jedem Fehler von vorn.
+                if wish == Wish::Faces {
+                    image.faces = Some(Arc::default());
+                }
+                self.error(text::portrait_failed(&e.0));
+                self.touch();
+                return;
+            }
+        }
+        if let Some(t) = missing {
+            self.error(t.into());
+        }
+        self.touch();
     }
 
     fn accept_lines(&mut self, ctx: &egui::Context, id: u32, source: ImageSource, g: Generated) {
@@ -545,6 +642,27 @@ impl Studio {
         let ids = self.selection();
         let free = self.project.layers.iter().filter(|l| !l.locked);
         free.map(|l| l.id).filter(|id| ids.contains(id)).collect()
+    }
+
+    /// Ebene, deren Einstellungen eine Leiste zeigt: die Hauptauswahl, wenn sie passt, sonst
+    /// die erste passende der Auswahl.
+    pub(crate) fn lead(&self, fits: impl Fn(&Layer) -> bool) -> Option<u32> {
+        let ids = self.selection();
+        let main = self.selected.into_iter().chain(ids);
+        let layers = &self.project.layers;
+        main.into_iter()
+            .find(|id| layers.iter().any(|l| l.id == *id && fits(l)))
+    }
+
+    pub(crate) fn layer_mut(&mut self, id: u32) -> Option<&mut Layer> {
+        self.project.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    /// Wendet eine Änderung an `lead` auch auf den Rest der Auswahl an.
+    pub(crate) fn follow(&mut self, lead: u32, change: impl Fn(&mut Layer)) {
+        let mut ids = self.movable();
+        ids.retain(|id| *id != lead);
+        self.layers_of(&ids).for_each(change);
     }
 
     pub fn select_all(&mut self, ids: Vec<u32>) {
@@ -764,7 +882,7 @@ impl Studio {
             let pen = self.project.nearest_pen(g.color);
             let pen = self.project.pens.iter().find(|p| p.id == pen);
             let pen = pen.cloned().unwrap_or_default();
-            let mut layer = Layer::from_vector(id, label, &pen, g.color, g.lines, g.areas);
+            let mut layer = Layer::from_vector(id, label, &pen, g, several.then_some(b));
             let c = layer.placement.center;
             layer.placement.center = target.center() + (c - b.center()) * k;
             layer.placement.scale = pt(k, k);
@@ -874,6 +992,12 @@ impl Studio {
                         self.accept_lines(ctx, layer, *source, g);
                     }
                 }
+                Done::Portrait {
+                    layer,
+                    picture,
+                    wish,
+                    result,
+                } => self.accept_portrait(layer, &picture, wish, result),
                 Done::ReadFailed { name, error } => self.error(text::read_failed(&name, &error)),
                 Done::Export { revision, export } => {
                     self.exporting = None;

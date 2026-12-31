@@ -25,6 +25,8 @@ pub struct Effects {
     pub contour_levels: u32,
     pub crop: Crop,
     pub frame: bool,
+    /// Abstand des Rahmens bei Text und Vektorgrafik, mm
+    pub margin: f64,
     /// Zittern der Hand, mm
     pub wobble: f64,
     pub wobble_length: f64,
@@ -42,6 +44,7 @@ impl Default for Effects {
             contour_levels: 3,
             crop: Crop::None,
             frame: false,
+            margin: 3.0,
             wobble: 0.0,
             wobble_length: 6.0,
             dash: 0.0,
@@ -51,10 +54,12 @@ impl Default for Effects {
 }
 
 impl Effects {
+    /// `open` sagt, wo überhaupt gezeichnet wird. Die Linien halten sich schon daran.
     pub fn apply(
         &self,
         mut lines: Vec<Polyline>,
         f: &Field,
+        open: impl Fn(Point) -> bool,
         ctl: &Control,
     ) -> Result<Vec<Polyline>, Cancelled> {
         ctl.check()?;
@@ -75,9 +80,22 @@ impl Effects {
             let extra = extra
                 .iter()
                 .map(|l| smooth(l, reach).into_iter().map(inside));
-            lines.extend(extra.map(Iterator::collect));
+            lines.extend(clip(extra.map(Iterator::collect).collect(), step, open));
         }
         ctl.check()?;
+        Ok(self.shape(lines, half))
+    }
+
+    /// Ändert sich ohne Bild etwas?
+    pub fn shapes(&self) -> bool {
+        self.crop != Crop::None || self.frame || self.wobble > 0.0 || self.dash > 0.0
+    }
+
+    /// Alles, was kein Bild braucht. Die Linien liegen in mm um die Mitte.
+    pub fn shape(&self, mut lines: Vec<Polyline>, half: Point) -> Vec<Polyline> {
+        if half.x.min(half.y) <= 0.0 {
+            return lines;
+        }
         let edge = self.edge(half);
         if self.crop != Crop::None {
             lines = clip(lines, 0.2, |p| self.inside(p, half));
@@ -90,11 +108,10 @@ impl Effects {
                 *l = self.shake(l, i as u32, half);
             }
         }
-        ctl.check()?;
         if self.dash > 0.0 {
             lines = lines.iter().flat_map(|l| self.cut(l)).collect();
         }
-        Ok(lines)
+        lines
     }
 
     fn corner(half: Point) -> f64 {
@@ -233,7 +250,7 @@ mod tests {
             gray: &gray,
             mm_per_px: 1.0,
         };
-        e.apply(lines, &f, &Control::default()).unwrap()
+        e.apply(lines, &f, |_| true, &Control::default()).unwrap()
     }
     fn wide() -> Vec<Polyline> {
         vec![vec![pt(-50.0, 0.0), pt(50.0, 0.0)]]

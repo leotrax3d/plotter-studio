@@ -12,7 +12,7 @@ pub(super) fn hilbert(p: Point, b: &Rect) -> u64 {
     const N: u32 = 1 << 16;
     let side = b.width().max(b.height()).max(1e-9);
     let q = (p - b.min) * (f64::from(N - 1) / side);
-    let (mut x, mut y) = (q.x as u32, q.y as u32);
+    let (mut x, mut y) = ((q.x as u32).min(N - 1), (q.y as u32).min(N - 1));
     let (mut d, mut s) = (0u64, N / 2);
     while s > 0 {
         let (rx, ry) = (u32::from(x & s > 0), u32::from(y & s > 0));
