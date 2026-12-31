@@ -143,14 +143,16 @@ impl Split {
     pub fn tone(&self, rgb: [u8; 3]) -> f32 {
         let ink = |c: [u8; 3]| c.map(|v| 255.0 - f32::from(v));
         let want = ink(rgb);
-        let mut best = (f32::INFINITY, usize::MAX, 0.0);
+        let mut best = (f32::MAX, usize::MAX, 0.0);
         for (i, pen) in self.palette.iter().enumerate() {
             let p = ink(*pen);
             let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             let t = (dot(want, p) / dot(p, p).max(1.0)).clamp(0.0, 1.0);
             let rest = [0, 1, 2].map(|k| want[k] - p[k] * t);
             let d = dot(rest, rest);
-            if d < best.0 {
+            // Mehrere Grautöne mischen dasselbe Grau. Dann nimmt es der hellste, der reicht.
+            let same = (d - best.0).abs() < 60.0;
+            if (d < best.0 && !same) || (same && t > best.2) {
                 best = (d, i, t);
             }
         }
@@ -869,6 +871,18 @@ mod tests {
         // Rosa gehört halb deckend dem roten Stift, Grau dem schwarzen
         assert!((tone(0, [255, 128, 128]) - 0.5).abs() < 0.01);
         assert_eq!(tone(1, [255, 128, 128]), 1.0);
+        // Graustifte teilen sich die Töne auf, der hellste ausreichende gewinnt.
+        let gray = |own, v| {
+            let palette = vec![
+                [25, 25, 28],
+                [99, 100, 104],
+                [148, 149, 152],
+                [200, 200, 202],
+            ];
+            Split { own, palette }.tone([v; 3])
+        };
+        assert!(gray(3, 225) < 0.6 && gray(0, 225) == 1.0);
+        assert!(gray(2, 170) < 0.4 && gray(1, 120) < 0.3 && gray(0, 40) < 0.2);
         assert!((tone(2, [100, 100, 100]) - 0.39).abs() < 0.01);
         for own in 0..3 {
             assert_eq!(tone(own, [255; 3]), 1.0);

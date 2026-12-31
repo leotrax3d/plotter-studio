@@ -419,6 +419,11 @@ fn alle_verfahren_sind_exportierbar() {
         Method::Mesh(Default::default()),
         Method::Tiles(Default::default()),
         Method::Letters(Default::default()),
+        Method::Curves(Default::default()),
+        Method::Halftone(halftone::Params {
+            free: true,
+            ..Default::default()
+        }),
     ] {
         h.state_mut().project.layers[0]
             .image
@@ -708,6 +713,7 @@ fn bildschirmfotos() {
             ),
             (Method::Tiles(Default::default()), "kacheln.png"),
             (Method::Letters(Default::default()), "buchstaben.png"),
+            (Method::Curves(Default::default()), "skizze.png"),
         ] {
             h.state_mut().project.layers[0]
                 .image

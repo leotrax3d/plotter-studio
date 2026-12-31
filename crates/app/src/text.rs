@@ -67,6 +67,12 @@ pub const SNAP: &str = "Blattkanten";
 pub const GRID: &str = "Raster";
 pub const PENS: &str = "Stifte";
 pub const ADD_PEN: &str = "Stift hinzufügen";
+pub const ADD_GRAYS: &str = "Graustifte hinzufügen";
+pub const GRAYS: [(&str, [u8; 3]); 3] = [
+    ("Hellgrau", [200, 200, 202]),
+    ("Mittelgrau", [148, 149, 152]),
+    ("Dunkelgrau", [99, 100, 104]),
+];
 pub const LIGHT_FIRST: &str = "Hell vor dunkel";
 pub const DEPTH: &str = "Andrucktiefe";
 pub const TRAVEL_HEIGHT: &str = "Fahrt";
@@ -120,7 +126,7 @@ pub const ORIENTATION: [(bool, &str); 2] = [(true, "Quer"), (false, "Hoch")];
 
 pub const METHOD: &str = "Verfahren";
 /// In der Reihenfolge von [`crate::gallery::KINDS`]
-pub const METHODS: [&str; 14] = [
+pub const METHODS: [&str; 15] = [
     "Zeichnung",
     "Konturen",
     "Mittellinie",
@@ -135,6 +141,7 @@ pub const METHODS: [&str; 14] = [
     "Netz",
     "Kacheln",
     "Buchstaben",
+    "Skizze",
 ];
 pub const SETTINGS: &str = "Einstellungen";
 pub const SPIRAL_KIND: [(bool, &str); 2] = [(false, "Spirale"), (true, "Ringe")];
@@ -161,6 +168,11 @@ pub const TILE_STYLES: [(tiles::Style, &str); 2] = [
     (tiles::Style::Squares, "Quadrate"),
 ];
 pub const TILE_SIZE: &str = "Kleinste";
+pub const LAYOUT: [(bool, &str); 2] = [(false, "Gitter"), (true, "Frei")];
+pub const WHITE_FILL: &str = "Weiß füllen";
+pub const REACH: &str = "Schwung";
+pub const CLARITY: &str = "Klarheit";
+pub const LAYERING: &str = "Überlagerung";
 pub const EFFECTS: &str = "Effekte";
 pub const DARK_FROM: &str = "Dunkel ab";
 pub const DARK_TO: &str = "Dunkel bis";
@@ -223,7 +235,7 @@ pub const PRESET: &str = "Vorlage";
 pub const PRESETS: &str = "Die Datei mit den Vorlagen";
 pub const PRESET_OWN: &str = "Eigene Werte";
 pub const PRESET_ADD: &str = "Als Vorlage speichern";
-pub const PRESET_NAMES: [&str; 13] = [
+pub const PRESET_NAMES: [&str; 16] = [
     "Standard",
     "Porträt fein",
     "Skizze schnell",
@@ -233,10 +245,13 @@ pub const PRESET_NAMES: [&str; 13] = [
     "Zeitungsdruck",
     "Bergkette",
     "Gekritzel",
-    "Low Poly",
+    "Netzporträt",
     "Buntglas",
-    "Eine Linie",
+    "Hilbertkurve",
     "Schreibmaschine",
+    "Eine Linie",
+    "Tanzende Quadrate",
+    "Geschwungen",
 ];
 pub const ZOOM_IN: &str = "Vergrößern";
 pub const ZOOM_OUT: &str = "Verkleinern";

@@ -2,6 +2,7 @@
 
 pub mod centerline;
 pub mod contour;
+pub mod curves;
 pub mod dots;
 pub mod effects;
 pub mod flow;
@@ -14,6 +15,7 @@ pub mod relief;
 pub mod sketch;
 pub mod spiral;
 pub mod tiles;
+mod tour;
 pub mod waves;
 
 use crate::geom::{Point, Polyline, length, pt};
@@ -38,6 +40,7 @@ pub enum Method {
     Mesh(mesh::Params),
     Tiles(tiles::Params),
     Letters(letters::Params),
+    Curves(curves::Params),
 }
 
 impl Method {
@@ -77,11 +80,11 @@ impl Method {
                 p.pitch = mm(1.6, 0.2, 5.0);
             }
             Self::Tiles(p) => p.spacing = mm(2.0, 0.3, 10.0),
-            Self::Contour(_)
-            | Self::Centerline(_)
-            | Self::Dots(_)
-            | Self::Mesh(_)
-            | Self::Letters(_) => {}
+            // Wie viele Punkte es braucht, hängt auch vom Bild ab, das rechnet das Verfahren.
+            Self::Dots(p) => p.line = width,
+            Self::Mesh(p) => p.line = width,
+            Self::Curves(p) => p.line = width,
+            Self::Contour(_) | Self::Centerline(_) | Self::Letters(_) => {}
         }
     }
 
@@ -90,8 +93,7 @@ impl Method {
             self,
             Self::Contour(_)
                 | Self::Centerline(_)
-                | Self::Dots(_)
-                | Self::Mesh(_)
+                | Self::Dots(dots::Params { connect: false, .. })
                 | Self::Letters(_)
         )
     }
@@ -219,6 +221,7 @@ pub fn run(method: &Method, field: &Field, ctl: &Control) -> Result<Vec<Polyline
         Method::Mesh(p) => mesh::run(p, field, ctl),
         Method::Tiles(p) => tiles::run(p, field, ctl),
         Method::Letters(p) => letters::run(p, field, ctl),
+        Method::Curves(p) => curves::run(p, field, ctl),
     }
 }
 
@@ -334,6 +337,14 @@ mod tests {
                 ..Default::default()
             }),
             Method::Letters(letters::Params::default()),
+            Method::Mesh(mesh::Params {
+                line: 0.5,
+                ..Default::default()
+            }),
+            Method::Halftone(halftone::Params {
+                free: true,
+                ..Default::default()
+            }),
         ];
         // Oben weiß, unten von links nach rechts immer dunkler
         let gray = Gray::new(160, 120, |x, y| match (x, y) {
@@ -380,6 +391,61 @@ mod tests {
                 assert!(lines.iter().flatten().all(|p| p.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn linienlaenge_trifft_den_tonwert() {
+        let connect = |line| {
+            Method::Dots(dots::Params {
+                connect: true,
+                line,
+                ..Default::default()
+            })
+        };
+        let mesh = |style| {
+            Method::Mesh(mesh::Params {
+                style,
+                line: 0.3,
+                ..Default::default()
+            })
+        };
+        let all = [
+            connect(0.3),
+            mesh(mesh::Style::Triangles),
+            mesh(mesh::Style::Cells),
+            Method::Halftone(halftone::Params {
+                free: true,
+                line: 0.3,
+                shape: halftone::Shape::Square,
+                ..Default::default()
+            }),
+            Method::Curves(curves::Params {
+                line: 0.3,
+                ..Default::default()
+            }),
+        ];
+        let mut bad = Vec::new();
+        for m in all {
+            for dark in [0.2, 0.5, 0.8] {
+                let gray = Gray::new(120, 100, |_, _| 1.0 - dark);
+                let f = Field {
+                    gray: &gray,
+                    mm_per_px: 0.5,
+                };
+                let lines = run(&m, &f, &Control::default()).unwrap();
+                let ink = lines.iter().map(|l| length(l)).sum::<f64>() * 0.3 / 3000.0;
+                // Skizzenlinien überdecken sich, die brauchen im Dunklen mehr.
+                let want = match m {
+                    Method::Curves(_) => -(1.0 - 0.88 * f64::from(dark)).ln(),
+                    _ => f64::from(dark),
+                };
+                let ratio = ink / want;
+                if !(0.8..1.2).contains(&ratio) {
+                    bad.push(format!("{m:?} {dark} {ratio}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

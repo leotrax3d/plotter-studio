@@ -1,8 +1,11 @@
 //! Punkte, dichter wo es dunkel ist (gewichtete Voronoi-Verteilung).
 
-use super::{Cancelled, Control, Field, Random};
-use crate::geom::{Point, Polyline, pt};
-use crate::optimize::{Ends, WORK, order};
+use super::{
+    Cancelled, Control, Field, Random,
+    tour::{hilbert, tour},
+};
+use crate::geom::{Point, Polyline, Rect, pt};
+use crate::optimize::Ends;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +20,11 @@ pub struct Params {
     /// Alle Punkte zu einer Linie verbinden
     pub connect: bool,
     pub seed: u32,
+    /// Strichbreite, aus der sich die Zahl der Punkte einer Linie ergibt, 0 nimmt `count`
+    pub line: f64,
+    pub density: f64,
+    /// So dunkel gilt Weiß, damit auch dort Linien entstehen
+    pub light: f64,
 }
 
 impl Default for Params {
@@ -27,35 +35,88 @@ impl Default for Params {
             size: 0.0,
             connect: false,
             seed: 1,
+            line: 0.0,
+            density: 1.0,
+            light: 0.0,
         }
+    }
+}
+
+/// Wie Punkte verteilt werden
+pub(crate) struct Scatter {
+    pub count: usize,
+    pub rounds: u32,
+    pub seed: u32,
+    /// Weiß gilt mindestens als so dunkel
+    pub light: f64,
+    /// Linien werden mit der Wurzel der Punktdichte dichter. Damit der Tonwert stimmt,
+    /// muss die Punktdichte deshalb mit dem Quadrat der Dunkelheit wachsen.
+    pub square: bool,
+}
+
+/// Höchstzahl der Punkte, wenn sie sich aus der Strichbreite ergibt
+const MOST: f64 = 120_000.0;
+
+impl Scatter {
+    fn weight(&self, dark: f64) -> f64 {
+        let d = dark.max(self.light);
+        match self.square {
+            _ if d < 0.02 => 0.0,
+            true => d * d,
+            false => d,
+        }
+    }
+
+    /// Zahl der Punkte, mit der Linien der Breite `line` den Tonwert treffen. `ink` ist die
+    /// Linienlänge je Punkt bei einem Punkt je mm².
+    pub fn fit(&mut self, f: &Field, line: f64, ink: f64, density: f64) {
+        let size = f.size();
+        let step = (size.x * size.y / 40_000.0).sqrt();
+        let (nx, ny) = ((size.x / step) as usize + 1, (size.y / step) as usize + 1);
+        let sum: f64 = (0..nx * ny)
+            .map(|i| {
+                let x = ((i % nx) as f64 + 0.5) * step - size.x / 2.0;
+                let y = ((i / nx) as f64 + 0.5) * step - size.y / 2.0;
+                self.weight(f.darkness(pt(x, y)))
+            })
+            .sum();
+        let count = sum * step * step * (density / (ink * line.max(0.05))).powi(2);
+        self.count = count.clamp(3.0, MOST) as usize;
     }
 }
 
 /// Verteilt Punkte nach Helligkeit. `share` ist der Anteil am ganzen Fortschritt.
 pub(crate) fn scatter(
-    count: usize,
-    rounds: u32,
-    seed: u32,
+    s: &Scatter,
     f: &Field,
     ctl: &Control,
     share: f32,
 ) -> Result<Vec<Point>, Cancelled> {
     let size = f.size();
+    let count = s.count.max(1);
     // Rechenraster: fein genug für die Punktzahl, unabhängig von der Bildgröße
     let step = (size.x * size.y / (count as f64 * 24.0).max(120_000.0)).sqrt();
     let (nx, ny) = ((size.x / step) as usize + 1, (size.y / step) as usize + 1);
     let half = size * 0.5;
-    let samples: Vec<(Point, f64)> = (0..nx * ny)
+    let mut samples: Vec<(Point, f64)> = (0..nx * ny)
         .map(|i| {
             let x = ((i % nx) as f64 + 0.5) * step - half.x;
             let y = ((i / nx) as f64 + 0.5) * step - half.y;
-            (pt(x, y), 1.0 - f64::from(f.brightness(pt(x, y))))
+            (pt(x, y), s.weight(f.darkness(pt(x, y))))
         })
-        .filter(|s| s.1 > 0.01)
+        .filter(|s| s.1 > 0.0)
         .collect();
     if samples.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Entlang einer flächenfüllenden Kurve in gleichen Portionen verteilt, sitzt überall schon
+    // die richtige Menge. Rein zufällig blieben Flecken, die kein Durchlauf mehr ausgleicht.
+    let area = Rect {
+        min: half * -1.0,
+        max: half,
+    };
+    samples.par_sort_by_cached_key(|s| hilbert(s.0, &area));
 
     let mut sum = 0.0;
     let cumulative: Vec<f64> = samples
@@ -65,19 +126,19 @@ pub(crate) fn scatter(
             sum
         })
         .collect();
-    let mut random = Random::new(seed);
+    let mut random = Random::new(s.seed);
     let mut points: Vec<Point> = (0..count)
-        .map(|_| {
-            let r = random.next() * sum;
+        .map(|i| {
+            let r = (i as f64 + random.next()) / count as f64 * sum;
             let i = cumulative.partition_point(|&c| c < r);
             let jitter = pt(random.next() - 0.5, random.next() - 0.5) * step;
             samples[i.min(samples.len() - 1)].0 + jitter
         })
         .collect();
 
-    for round in 0..rounds {
+    for round in 0..s.rounds {
         ctl.check()?;
-        ctl.set_progress(share * round as f32 / rounds as f32);
+        ctl.set_progress(share * round as f32 / s.rounds as f32);
         let grid = Ends::from_points(points.clone());
         let nearest: Vec<usize> = samples
             .par_iter()
@@ -101,18 +162,23 @@ pub(crate) fn scatter(
 }
 
 pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
-    let count = p.count.clamp(1, 100_000) as usize;
+    let mut s = Scatter {
+        count: p.count.clamp(1, 100_000) as usize,
+        rounds: p.rounds,
+        seed: p.seed,
+        light: p.light,
+        square: p.connect,
+    };
+    if p.connect && p.line > 0.0 {
+        s.fit(f, p.line, 1.0, p.density);
+    }
     let share = if p.connect { 0.5 } else { 1.0 };
-    let points = scatter(count, p.rounds, p.seed, f, ctl, share)?;
+    let points = scatter(&s, f, ctl, share)?;
     if points.is_empty() {
         return Ok(Vec::new());
     }
-    let half = f.size() * 0.5;
     if p.connect {
-        let dots = points.into_iter().map(|q| vec![q]).collect();
-        // Großzügige Grenze: Meist ist die Suche vorher fertig und das Ergebnis wiederholbar.
-        let line = order(dots, pt(-half.x, -half.y), 4 * WORK, ctl)?;
-        return Ok(vec![line.concat()]);
+        return Ok(vec![tour(points, ctl, share)?]);
     }
     if p.size <= 0.0 {
         return Ok(points.into_iter().map(|q| vec![q]).collect());

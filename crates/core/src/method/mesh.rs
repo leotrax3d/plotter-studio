@@ -1,6 +1,9 @@
 //! Netz über verteilten Punkten: Dreiecke, Zellen oder ein Baum.
 
-use super::{Cancelled, Control, Field, clip, dots::scatter};
+use super::{
+    Cancelled, Control, Field, clip,
+    dots::{Scatter, scatter},
+};
 use crate::geom::{Point, Polyline, pt};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +22,10 @@ pub struct Params {
     pub count: u32,
     pub rounds: u32,
     pub seed: u32,
+    /// Strichbreite, aus der sich die Zahl der Punkte ergibt, 0 nimmt `count`
+    pub line: f64,
+    pub density: f64,
+    pub light: f64,
 }
 
 impl Default for Params {
@@ -28,6 +35,9 @@ impl Default for Params {
             count: 2000,
             rounds: 15,
             seed: 1,
+            line: 0.0,
+            density: 1.0,
+            light: 0.0,
         }
     }
 }
@@ -199,8 +209,23 @@ fn clip_to(a: Point, b: Point, half: Point) -> Option<(Point, Point)> {
 }
 
 pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
-    let count = p.count.clamp(3, 20_000) as usize;
-    let points = scatter(count, p.rounds, p.seed, f, ctl, 0.5)?;
+    let mut s = Scatter {
+        count: p.count.clamp(3, 100_000) as usize,
+        rounds: p.rounds,
+        seed: p.seed,
+        light: p.light,
+        square: true,
+    };
+    if p.line > 0.0 {
+        // Linienlänge je Punkt in einem gleichmäßigen Netz
+        let ink = match p.style {
+            Style::Triangles => 3.22,
+            Style::Cells => 1.86,
+            Style::Tree => 0.68,
+        };
+        s.fit(f, p.line, ink, p.density);
+    }
+    let points = scatter(&s, f, ctl, 0.5)?;
     if points.is_empty() {
         return Ok(Vec::new());
     }
@@ -218,8 +243,15 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
             edges.extend(next.map(|&o| (center(t), center(&triangles[o]))));
         }
     } else {
+        // Hauchdünne Dreiecke am Rand ergäben nur einen dicken schwarzen Strich.
+        let flat = |t: &&Triangle| {
+            let [a, b, c] = t.v.map(|v| points[v]);
+            let long = a.dist(b).max(b.dist(c)).max(c.dist(a));
+            p.style == Style::Tree || cross(a, b, c) > 0.2 * long * long
+        };
         let mut pairs: Vec<(usize, usize)> = triangles
             .iter()
+            .filter(flat)
             .flat_map(|t| [(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])])
             .map(|(a, b)| (a.min(b), a.max(b)))
             .filter(|e| e.1 < real)
@@ -255,11 +287,14 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
     // Über weiße Flächen spannt sich nichts.
     if p.style == Style::Cells {
         let step = (f.mm_per_px * 0.5).clamp(0.05, 0.5);
-        return Ok(clip(edges.collect(), step, |p| f.darkness(p) >= 0.03));
+        let p_light = p.light >= 0.02;
+        return Ok(clip(edges.collect(), step, |p| {
+            p_light || f.darkness(p) >= 0.03
+        }));
     }
     let covered = |l: &Polyline| {
         let at = |k: i32| f.darkness(l[0] + (l[1] - l[0]) * (f64::from(k) / 4.0));
-        (0..5).map(at).sum::<f64>() / 5.0 > 0.03
+        (0..5).map(at).sum::<f64>() / 5.0 > 0.03 || p.light >= 0.02
     };
     Ok(edges.filter(covered).collect())
 }

@@ -15,7 +15,7 @@ const WIDTH: f64 = 40.0;
 const HEIGHT: f64 = 28.0;
 
 /// Alle Verfahren mit Standardwerten
-pub fn kinds() -> [Method; 14] {
+pub fn kinds() -> [Method; 15] {
     [
         Method::Sketch(Default::default()),
         Method::Contour(Default::default()),
@@ -31,6 +31,7 @@ pub fn kinds() -> [Method; 14] {
         Method::Mesh(Default::default()),
         Method::Tiles(Default::default()),
         Method::Letters(Default::default()),
+        Method::Curves(Default::default()),
     ]
 }
 

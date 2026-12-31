@@ -6,7 +6,7 @@ Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebaut
 
 - **Import:** SVG, PNG, JPEG, WebP, BMP über Dialog, Ablegen oder Zwischenablage
 - **Bild zu Linien:** Zeichnung, Konturen, Mittellinie, Schraffur, Wellen, Punkte, Flowfield,
-  Spirale, Raster, Relief, Schlaufen, Netz, Kacheln, Buchstaben, mit Vorlagen und Linienglättung
+  Spirale, Raster, Relief, Schlaufen, Netz, Kacheln, Buchstaben, Skizze, mit Vorlagen und Linienglättung
 - **Effekte:** Tonbereich, Konturen dazu, runder Zuschnitt, Rahmen, Zittern, gestrichelt
 - **Pinsel:** Bildteile ausblenden oder dichter zeichnen
 - **SVG-Flächen** schraffieren, Verdecktes bleibt frei

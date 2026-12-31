@@ -1,7 +1,8 @@
 //! Raster wie im Zeitungsdruck: Formen auf einem Gitter, dunkel heißt groß.
 
-use super::{Cancelled, Control, Field};
-use crate::geom::{Point, Polyline, pt};
+use super::dots::{Scatter, scatter};
+use super::{Cancelled, Control, Field, Random};
+use crate::geom::{Point, Polyline, Rect, pt};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -26,6 +27,11 @@ pub struct Params {
     pub fill: bool,
     /// Strichabstand beim Füllen
     pub line: f64,
+    /// Frei verteilt und gedreht statt auf einem Gitter: dunkel heißt klein und dicht
+    pub free: bool,
+    pub density: f64,
+    pub light: f64,
+    pub seed: u32,
 }
 
 impl Default for Params {
@@ -37,11 +43,18 @@ impl Default for Params {
             size: 0.95,
             fill: false,
             line: 0.5,
+            free: false,
+            density: 1.0,
+            light: 0.0,
+            seed: 1,
         }
     }
 }
 
 pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
+    if p.free {
+        return free(p, f, ctl);
+    }
     let spacing = p.spacing.max(0.3);
     let half = f.size() * 0.5;
     let n = (half.len() / spacing).ceil() as i32;
@@ -78,6 +91,64 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
         })
         .collect();
     Ok(rows?.concat())
+}
+
+/// Jede Form so groß wie der Platz um ihren Punkt
+fn free(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
+    // Umfang, wenn der nächste Nachbar 1 mm entfernt ist
+    let around = match p.shape {
+        Shape::Circle => TAU / 2.0,
+        Shape::Square => 2.83,
+        Shape::Triangle => 2.6,
+        Shape::Cross => 2.0,
+    };
+    let mut s = Scatter {
+        count: 0,
+        rounds: 20,
+        seed: p.seed,
+        light: p.light,
+        square: true,
+    };
+    // Enger als eine Strichbreite geht der Tonwert nicht mehr auf, dort wird es schwarz.
+    s.fit(f, p.line, around * p.size.max(0.2), p.density);
+    let points = scatter(&s, f, ctl, 0.9)?;
+    let half = f.size() * 0.5;
+    let near = neighbours(&points);
+    let mut random = Random::new(p.seed);
+    let mut lines = Vec::new();
+    for (i, (&q, d)) in points.iter().zip(near).enumerate() {
+        if i % 1024 == 0 {
+            ctl.check()?;
+        }
+        let (s, c) = (random.next() * TAU).sin_cos();
+        let border = (half.x - q.x.abs()).min(half.y - q.y.abs());
+        let mut r = (d / 2.0 * p.size).min(border).min(10.0);
+        while r > 0.05 {
+            let turn = |v: Point| q + pt(v.x * c - v.y * s, v.x * s + v.y * c);
+            shape(p.shape, r, turn, &mut lines);
+            r -= p.line.max(0.1);
+            if !p.fill || p.shape == Shape::Cross {
+                break;
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// Mittlerer Abstand zu den nächsten Nachbarn
+fn neighbours(points: &[Point]) -> Vec<f64> {
+    let Some(b) = Rect::around(points.iter().copied()).filter(|_| points.len() > 4) else {
+        return vec![2.0; points.len()];
+    };
+    let all = super::tour::neighbours(points, &b);
+    let mean = |(i, n): (usize, &Vec<u32>)| {
+        let near = n
+            .iter()
+            .take(4)
+            .map(|&k| points[k as usize].dist(points[i]));
+        near.sum::<f64>() / n.len().clamp(1, 4) as f64
+    };
+    all.iter().enumerate().map(mean).collect()
 }
 
 fn shape(kind: Shape, r: f64, at: impl Fn(Point) -> Point, out: &mut Vec<Polyline>) {

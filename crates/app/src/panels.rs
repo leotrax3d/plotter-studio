@@ -14,7 +14,7 @@ use plotter_core::gcode::emit::format_duration;
 use plotter_core::gcode::trace::PenZ;
 use plotter_core::method::effects::Effects;
 use plotter_core::method::halftone::Shape;
-use plotter_core::method::{Method, Preset, mesh, sketch};
+use plotter_core::method::{Method, Preset, dots, halftone, mesh, sketch};
 use plotter_core::profile::{HeightMode, Profile};
 use plotter_core::raster::{Adjust, Threshold};
 
@@ -752,13 +752,29 @@ fn built_in() -> Vec<Preset> {
         Method::Halftone(Default::default()),
         Method::Relief(Default::default()),
         Method::Loops(Default::default()),
-        Method::Mesh(Default::default()),
+        Method::Mesh(mesh::Params {
+            light: 0.08,
+            ..Default::default()
+        }),
         Method::Mesh(mesh::Params {
             style: mesh::Style::Cells,
             ..Default::default()
         }),
         Method::Tiles(Default::default()),
         Method::Letters(Default::default()),
+        Method::Dots(dots::Params {
+            connect: true,
+            light: 0.08,
+            ..Default::default()
+        }),
+        Method::Halftone(halftone::Params {
+            shape: Shape::Square,
+            free: true,
+            size: 1.1,
+            light: 0.1,
+            ..Default::default()
+        }),
+        Method::Curves(Default::default()),
     ];
     let all = kinds.map(Method::Sketch).into_iter().chain(others);
     let all = text::PRESET_NAMES.iter().zip(all);
@@ -946,6 +962,12 @@ fn method(app: &mut Studio, ui: &mut Ui) {
         section(ui, text::SETTINGS, |ui| {
             if image.method.has_spacing() {
                 check(ui, &mut image.fit, text::FIT_PEN);
+                // Ohne Strichbreite gilt die eingestellte Anzahl.
+                match &mut image.method {
+                    Method::Dots(p) if !image.fit => p.line = 0.0,
+                    Method::Mesh(p) if !image.fit => p.line = 0.0,
+                    _ => {}
+                }
             }
             let fit = image.fit;
             match &mut image.method {
@@ -997,7 +1019,12 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     check(ui, &mut p.skip_white, text::SKIP_WHITE);
                 }
                 Method::Dots(p) => {
-                    slider(ui, text::DOT_COUNT, &mut p.count, 100..=20_000, 0, "");
+                    if p.connect && fit {
+                        slider(ui, text::DENSITY, &mut p.density, 0.2..=1.5, 2, "");
+                    } else {
+                        slider(ui, text::DOT_COUNT, &mut p.count, 100..=100_000, 0, "");
+                    }
+                    slider(ui, text::WHITE_FILL, &mut p.light, 0.0..=0.5, 2, "");
                     slider(ui, text::ROUNDS, &mut p.rounds, 0..=100, 0, "");
                     if !p.connect {
                         value(ui, text::DOT_SIZE, &mut p.size, 0.0..=10.0, &FINE);
@@ -1016,9 +1043,17 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                 }
                 Method::Halftone(p) => {
                     segments(ui, &mut p.shape, &text::SHAPES);
-                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.5..=20.0);
+                    segments(ui, &mut p.free, &text::LAYOUT);
                     slider(ui, text::SHAPE_SIZE, &mut p.size, 0.2..=1.5, 2, "");
-                    slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
+                    if p.free {
+                        spacing(ui, fit, text::WIDTH, &mut p.line, 0.1..=5.0);
+                        slider(ui, text::DENSITY, &mut p.density, 0.2..=1.5, 2, "");
+                        slider(ui, text::WHITE_FILL, &mut p.light, 0.0..=0.5, 2, "");
+                        slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
+                    } else {
+                        spacing(ui, fit, text::SPACING, &mut p.spacing, 0.5..=20.0);
+                        slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
+                    }
                     if p.shape != Shape::Cross {
                         check(ui, &mut p.fill, text::SHAPE_FILL);
                     }
@@ -1039,7 +1074,12 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                 }
                 Method::Mesh(p) => {
                     segments(ui, &mut p.style, &text::MESH_STYLES);
-                    slider(ui, text::DOT_COUNT, &mut p.count, 50..=20_000, 0, "");
+                    if fit {
+                        slider(ui, text::DENSITY, &mut p.density, 0.2..=1.5, 2, "");
+                    } else {
+                        slider(ui, text::DOT_COUNT, &mut p.count, 50..=100_000, 0, "");
+                    }
+                    slider(ui, text::WHITE_FILL, &mut p.light, 0.0..=0.5, 2, "");
                     slider(ui, text::ROUNDS, &mut p.rounds, 0..=100, 0, "");
                     slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
                 }
@@ -1048,6 +1088,15 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     spacing(ui, fit, text::TILE_SIZE, &mut p.spacing, 0.3..=10.0);
                     slider(ui, text::LEVELS, &mut p.levels, 0..=6, 0, "");
                     check(ui, &mut p.skip_white, text::SKIP_WHITE);
+                }
+                Method::Curves(p) => {
+                    spacing(ui, fit, text::WIDTH, &mut p.line, 0.1..=5.0);
+                    slider(ui, text::DENSITY, &mut p.density, 0.2..=1.5, 2, "");
+                    slider(ui, text::REACH, &mut p.reach, 1.0..=40.0, 1, " mm");
+                    slider(ui, text::CLARITY, &mut p.clarity, 0.0..=1.0, 2, "");
+                    slider(ui, text::LAYERING, &mut p.layers, 1.0..=6.0, 1, "");
+                    value(ui, text::MAX_LENGTH, &mut p.max_length, 5.0..=5000.0, &MM);
+                    slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
                 }
                 Method::Letters(p) => {
                     value(ui, text::CAP_HEIGHT, &mut p.size, 1.0..=30.0, &FINE);
@@ -1189,6 +1238,14 @@ fn pens(app: &mut Studio, ui: &mut Ui) {
                 }
             });
         });
+        let missing = |c: &[u8; 3]| !app.project.pens.iter().any(|p| p.color == *c);
+        let new: Vec<_> = text::GRAYS.iter().filter(|g| missing(&g.1)).collect();
+        if wide_button(ui, text::ADD_GRAYS, false, !new.is_empty()).clicked() {
+            for (name, color) in new {
+                app.project.add_pen((*name).into(), *color);
+            }
+            changed = true;
+        }
         changed |= check(ui, &mut app.project.light_first, text::LIGHT_FIRST);
         ui.add_enabled_ui(app.project.pens.len() > 1, |ui| {
             changed |= check(ui, &mut app.project.marks, text::MARKS);
