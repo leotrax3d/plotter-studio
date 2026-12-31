@@ -398,7 +398,7 @@ fn zeichnen_und_text() {
 
 #[test]
 fn alle_verfahren_sind_exportierbar() {
-    use plotter_core::method::{Method, centerline, contour, dots, flow, waves};
+    use plotter_core::method::*;
     let mut h = app();
     h.event(ball());
     settle(&mut h);
@@ -412,6 +412,13 @@ fn alle_verfahren_sind_exportierbar() {
             ..dots::Params::default()
         }),
         Method::Flow(flow::Params::default()),
+        Method::Spiral(Default::default()),
+        Method::Halftone(Default::default()),
+        Method::Relief(Default::default()),
+        Method::Loops(Default::default()),
+        Method::Mesh(Default::default()),
+        Method::Tiles(Default::default()),
+        Method::Letters(Default::default()),
     ] {
         h.state_mut().project.layers[0]
             .image
@@ -424,6 +431,31 @@ fn alle_verfahren_sind_exportierbar() {
         let e = h.state().current_export().unwrap();
         assert!(!e.report.blocked(), "{m:?} {:?}", e.report.issues);
     }
+}
+
+#[test]
+fn verfahren_und_effekte_ueber_die_leiste() {
+    use plotter_core::method::Method;
+    let mut h = app();
+    h.event(ball());
+    settle(&mut h);
+    h.state_mut().set_stage(Stage::Lines);
+    settle(&mut h);
+    for name in text::METHODS.iter().rev() {
+        h.get_by_label(name).click();
+        settle(&mut h);
+        assert!(!h.state().project.layers[0].lines.is_empty(), "{name}");
+    }
+    let image = |h: &Harness<'_, Studio>| h.state().project.layers[0].image.clone().unwrap();
+    assert!(matches!(image(&h).method, Method::Sketch(_)));
+    let before = h.state().project.layers[0].lines.len();
+    h.get_by_label(text::FRAME).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(text::FRAME).click();
+    settle(&mut h);
+    assert!(image(&h).effects.frame);
+    assert_eq!(h.state().project.layers[0].lines.len(), before + 1);
+    assert!(!h.state().current_export().unwrap().report.blocked());
 }
 
 #[test]
@@ -650,7 +682,7 @@ fn bildschirmfotos() {
     shot(&mut h, "geteilt3.png");
     h.state_mut().set_pane_count(1);
     {
-        use plotter_core::method::{Method, dots, flow, waves};
+        use plotter_core::method::{Method, dots, flow, mesh, waves};
         for (m, name) in [
             (Method::Waves(waves::Params::default()), "wellen.png"),
             (Method::Dots(dots::Params::default()), "punkte.png"),
@@ -662,6 +694,20 @@ fn bildschirmfotos() {
                 "verbunden.png",
             ),
             (Method::Flow(flow::Params::default()), "flow.png"),
+            (Method::Spiral(Default::default()), "spirale.png"),
+            (Method::Halftone(Default::default()), "raster.png"),
+            (Method::Relief(Default::default()), "relief.png"),
+            (Method::Loops(Default::default()), "schlaufen.png"),
+            (Method::Mesh(Default::default()), "netz.png"),
+            (
+                Method::Mesh(mesh::Params {
+                    style: mesh::Style::Cells,
+                    ..Default::default()
+                }),
+                "zellen.png",
+            ),
+            (Method::Tiles(Default::default()), "kacheln.png"),
+            (Method::Letters(Default::default()), "buchstaben.png"),
         ] {
             h.state_mut().project.layers[0]
                 .image

@@ -7,12 +7,14 @@ use crate::widgets::{
     DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
     swatch, toggle, tool, value, wide_button,
 };
-use crate::{calibrate, depth::depth, text, theme};
+use crate::{calibrate, depth::depth, gallery::gallery, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
 use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
 use plotter_core::gcode::trace::PenZ;
-use plotter_core::method::{Method, Preset, centerline, contour, dots, flow, hatch, sketch, waves};
+use plotter_core::method::effects::Effects;
+use plotter_core::method::halftone::Shape;
+use plotter_core::method::{Method, Preset, mesh, sketch};
 use plotter_core::profile::{HeightMode, Profile};
 use plotter_core::raster::{Adjust, Threshold};
 
@@ -745,12 +747,27 @@ fn built_in() -> Vec<Preset> {
             ..base
         },
     ];
-    let all = text::PRESET_NAMES.iter().zip(kinds);
-    all.map(|(name, p)| Preset {
+    let others = [
+        Method::Spiral(Default::default()),
+        Method::Halftone(Default::default()),
+        Method::Relief(Default::default()),
+        Method::Loops(Default::default()),
+        Method::Mesh(Default::default()),
+        Method::Mesh(mesh::Params {
+            style: mesh::Style::Cells,
+            ..Default::default()
+        }),
+        Method::Tiles(Default::default()),
+        Method::Letters(Default::default()),
+    ];
+    let all = kinds.map(Method::Sketch).into_iter().chain(others);
+    let all = text::PRESET_NAMES.iter().zip(all);
+    all.map(|(name, method)| Preset {
         name: (*name).into(),
-        method: Method::Sketch(p),
+        method,
         smooth: Default::default(),
         fit: true,
+        effects: Effects::default(),
     })
     .collect()
 }
@@ -769,6 +786,7 @@ fn presets(app: &mut Studio, ui: &mut Ui) {
         method: image.method,
         smooth: image.smooth,
         fit: image.fit,
+        effects: image.effects,
     };
     let list = built_in();
     let own = list.len();
@@ -784,9 +802,9 @@ fn presets(app: &mut Studio, ui: &mut Ui) {
         }
         m
     };
-    let current = list
-        .iter()
-        .position(|p| (fitted(p), p.smooth, p.fit) == (now.method, now.smooth, now.fit));
+    let current = list.iter().position(|p| {
+        (fitted(p), p.smooth, p.fit, p.effects) == (now.method, now.smooth, now.fit, now.effects)
+    });
     let mut choose = None;
     let mut store = false;
     section(ui, text::PRESET, |ui| {
@@ -841,7 +859,9 @@ fn presets(app: &mut Studio, ui: &mut Ui) {
     if let Some(i) = choose
         && let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut())
     {
-        (image.method, image.smooth, image.fit) = (fitted(&list[i]), list[i].smooth, list[i].fit);
+        let p = &list[i];
+        image.method = fitted(p);
+        (image.smooth, image.fit, image.effects) = (p.smooth, p.fit, p.effects);
         app.touch();
     }
 }
@@ -870,6 +890,44 @@ fn fill(app: &mut Studio, ui: &mut Ui) {
     }
 }
 
+fn effects(ui: &mut Ui, e: &mut Effects) {
+    section(ui, text::EFFECTS, |ui| {
+        if slider(ui, text::DARK_FROM, &mut e.dark_from, 0.0..=1.0, 2, "") {
+            e.dark_to = e.dark_to.max(e.dark_from);
+        }
+        if slider(ui, text::DARK_TO, &mut e.dark_to, 0.0..=1.0, 2, "") {
+            e.dark_from = e.dark_from.min(e.dark_to);
+        }
+        check(ui, &mut e.contours, text::ADD_CONTOURS);
+        if e.contours {
+            slider(ui, text::LEVELS, &mut e.contour_levels, 1..=16, 0, "");
+        }
+        row(ui, text::CROP_SHAPE, |ui| {
+            segments(ui, &mut e.crop, &text::CROPS)
+        });
+        check(ui, &mut e.frame, text::FRAME);
+        slider(ui, text::WOBBLE, &mut e.wobble, 0.0..=3.0, 2, " mm");
+        if e.wobble > 0.0 {
+            slider(
+                ui,
+                text::WOBBLE_LENGTH,
+                &mut e.wobble_length,
+                1.0..=50.0,
+                1,
+                " mm",
+            );
+        }
+        slider(ui, text::DASH, &mut e.dash, 0.0..=30.0, 1, " mm");
+        if e.dash > 0.0 {
+            slider(ui, text::GAP_LENGTH, &mut e.gap, 0.2..=30.0, 1, " mm");
+        }
+        let changed = *e != Effects::default();
+        if wide_button(ui, text::EFFECTS_RESET, false, changed).clicked() {
+            *e = Effects::default();
+        }
+    });
+}
+
 fn method(app: &mut Studio, ui: &mut Ui) {
     let count = app.selected_layer().map(|l| l.lines.len());
     let Some(count) = count else {
@@ -879,35 +937,13 @@ fn method(app: &mut Studio, ui: &mut Ui) {
     let mut underlay = app.show_image;
     presets(app, ui);
     if let Some(image) = app.selected_layer().and_then(|l| l.image.as_mut()) {
-        let before = (image.method, image.smooth, image.fit);
+        let before = (image.method, image.smooth, image.fit, image.effects);
         section(ui, text::METHOD, |ui| {
-            let mut kind = match image.method {
-                Method::Sketch(_) => 0,
-                Method::Contour(_) => 1,
-                Method::Centerline(_) => 2,
-                Method::Hatch(_) => 3,
-                Method::Waves(_) => 4,
-                Method::Dots(_) => 5,
-                Method::Flow(_) => 6,
-            };
-            let mut other = false;
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for line in text::METHODS {
-                    other |= segments(ui, &mut kind, line);
-                }
-            });
-            if other {
-                image.method = match kind {
-                    0 => Method::Sketch(sketch::Params::default()),
-                    1 => Method::Contour(contour::Params::default()),
-                    2 => Method::Centerline(centerline::Params::default()),
-                    3 => Method::Hatch(hatch::Params::default()),
-                    4 => Method::Waves(waves::Params::default()),
-                    5 => Method::Dots(dots::Params::default()),
-                    _ => Method::Flow(flow::Params::default()),
-                };
+            if let Some(m) = gallery(ui, &image.method) {
+                image.method = m;
             }
+        });
+        section(ui, text::SETTINGS, |ui| {
             if image.method.has_spacing() {
                 check(ui, &mut image.fit, text::FIT_PEN);
             }
@@ -969,6 +1005,54 @@ fn method(app: &mut Studio, ui: &mut Ui) {
                     slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
                     check(ui, &mut p.connect, text::CONNECT);
                 }
+                Method::Spiral(p) => {
+                    segments(ui, &mut p.rings, &text::SPIRAL_KIND);
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.5..=10.0);
+                    spacing(ui, fit, text::WAVELENGTH, &mut p.wavelength, 0.5..=10.0);
+                    slider(ui, text::AMPLITUDE, &mut p.amplitude, 0.0..=2.0, 2, "");
+                    let v = [&mut p.x, &mut p.y];
+                    pair(ui, text::CENTER, ["X", "Y"], v, -1.0..=1.0, &TIMES);
+                    check(ui, &mut p.skip_white, text::SKIP_WHITE);
+                }
+                Method::Halftone(p) => {
+                    segments(ui, &mut p.shape, &text::SHAPES);
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.5..=20.0);
+                    slider(ui, text::SHAPE_SIZE, &mut p.size, 0.2..=1.5, 2, "");
+                    slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
+                    if p.shape != Shape::Cross {
+                        check(ui, &mut p.fill, text::SHAPE_FILL);
+                    }
+                }
+                Method::Relief(p) => {
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.3..=10.0);
+                    slider(ui, text::RELIEF_HEIGHT, &mut p.height, 0.0..=60.0, 1, " mm");
+                    slider(ui, text::RELIEF_SMOOTH, &mut p.smooth, 0.0..=10.0, 1, " mm");
+                    check(ui, &mut p.invert, text::RELIEF_INVERT);
+                    check(ui, &mut p.skip_white, text::SKIP_WHITE);
+                }
+                Method::Loops(p) => {
+                    spacing(ui, fit, text::SPACING, &mut p.spacing, 0.5..=15.0);
+                    spacing(ui, fit, text::PITCH, &mut p.pitch, 0.2..=5.0);
+                    slider(ui, text::SHAPE_SIZE, &mut p.size, 0.2..=3.0, 2, "");
+                    slider(ui, text::ANGLE, &mut p.angle, -90.0..=90.0, 0, "°");
+                    check(ui, &mut p.skip_white, text::SKIP_WHITE);
+                }
+                Method::Mesh(p) => {
+                    segments(ui, &mut p.style, &text::MESH_STYLES);
+                    slider(ui, text::DOT_COUNT, &mut p.count, 50..=20_000, 0, "");
+                    slider(ui, text::ROUNDS, &mut p.rounds, 0..=100, 0, "");
+                    slider(ui, text::SEED, &mut p.seed, 1..=999, 0, "");
+                }
+                Method::Tiles(p) => {
+                    segments(ui, &mut p.style, &text::TILE_STYLES);
+                    spacing(ui, fit, text::TILE_SIZE, &mut p.spacing, 0.3..=10.0);
+                    slider(ui, text::LEVELS, &mut p.levels, 0..=6, 0, "");
+                    check(ui, &mut p.skip_white, text::SKIP_WHITE);
+                }
+                Method::Letters(p) => {
+                    value(ui, text::CAP_HEIGHT, &mut p.size, 1.0..=30.0, &FINE);
+                    slider(ui, text::SPACING, &mut p.spacing, 0.6..=2.0, 2, "");
+                }
                 Method::Flow(p) => {
                     spacing(ui, fit, text::SPACING, &mut p.spacing, 0.3..=5.0);
                     slider(ui, text::VORTEX, &mut p.scale, 5.0..=200.0, 0, " mm");
@@ -987,7 +1071,8 @@ fn method(app: &mut Studio, ui: &mut Ui) {
             }
             check(ui, &mut underlay, text::SHOW_IMAGE);
         });
-        changed = (image.method, image.smooth, image.fit) != before;
+        effects(ui, &mut image.effects);
+        changed = (image.method, image.smooth, image.fit, image.effects) != before;
     }
     app.show_image = underlay;
     if changed {

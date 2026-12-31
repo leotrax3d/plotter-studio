@@ -4,6 +4,7 @@ pub mod app;
 mod calibrate;
 mod canvas;
 mod depth;
+mod gallery;
 mod jobs;
 mod panels;
 pub mod player;

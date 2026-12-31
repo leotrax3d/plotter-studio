@@ -6,7 +6,8 @@ Wandelt Bilder und Vektorgrafiken in G-Code für einen zum Stiftplotter umgebaut
 
 - **Import:** SVG, PNG, JPEG, WebP, BMP über Dialog, Ablegen oder Zwischenablage
 - **Bild zu Linien:** Zeichnung, Konturen, Mittellinie, Schraffur, Wellen, Punkte, Flowfield,
-  mit Vorlagen und Linienglättung
+  Spirale, Raster, Relief, Schlaufen, Netz, Kacheln, Buchstaben, mit Vorlagen und Linienglättung
+- **Effekte:** Tonbereich, Konturen dazu, runder Zuschnitt, Rahmen, Zittern, gestrichelt
 - **Pinsel:** Bildteile ausblenden oder dichter zeichnen
 - **SVG-Flächen** schraffieren, Verdecktes bleibt frei
 - **Zeichnen:** Freihand, Linie, Rechteck, Ellipse, Text mit Einlinien-Schrift
@@ -63,7 +64,7 @@ Im Assistenten unter „Höhe“ oder im Druckerprofil:
 - **Einstellen**: Nach jedem Einsetzen fährt der Drucker auf die Fahrhöhe und
   wartet. Den Stift im eingestellten Abstand über dem Papier festklemmen, dann weiter.
 - **Antasten** (Standard, bei jeder Datei nach jedem Einsetzen): Der Stift tastet das Papier selbst an, gefahren wird im eingestellten Abstand
-  darüber. Am Drucker noch nicht erprobt. Voraussetzungen: Die Kraft der Kassette läuft über
+  darüber. Voraussetzungen: Die Kraft der Kassette läuft über
   die Loadcell, und die Feder ist vorgespannt (nach Simulation ab etwa 70 g). Löst der Stift
   nicht aus, fährt der Drucker weiter, bis die Düse aufsetzt. Beim ersten Mal
   mit altem Stift testen und die Hand am Netzschalter lassen. Nach einem Abbruch während des

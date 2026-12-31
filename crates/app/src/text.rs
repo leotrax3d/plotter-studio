@@ -5,6 +5,9 @@ use eframe::egui::Key;
 use plotter_core::calib::Step;
 use plotter_core::font::Font;
 use plotter_core::gcode::check::IssueKind;
+use plotter_core::method::effects::Crop;
+use plotter_core::method::halftone::Shape;
+use plotter_core::method::{mesh, tiles};
 use plotter_core::profile::HeightMode;
 use plotter_core::raster::Brush;
 use plotter_core::raster::ImageError;
@@ -66,6 +69,7 @@ pub const PENS: &str = "Stifte";
 pub const ADD_PEN: &str = "Stift hinzufügen";
 pub const LIGHT_FIRST: &str = "Hell vor dunkel";
 pub const DEPTH: &str = "Andrucktiefe";
+pub const TRAVEL_HEIGHT: &str = "Fahrt";
 pub const Z_CORRECTION: &str = "Z-Korrektur";
 pub const SPLIT: &str = "Nach Stiften trennen";
 pub const FROM_PROJECT: &str = "Aus Projektdatei";
@@ -115,11 +119,64 @@ pub const FORMATS: [(usize, &str); 4] = [(0, "A4"), (1, "A5"), (2, "A6"), (3, "E
 pub const ORIENTATION: [(bool, &str); 2] = [(true, "Quer"), (false, "Hoch")];
 
 pub const METHOD: &str = "Verfahren";
-pub const METHODS: [&[(usize, &str)]; 3] = [
-    &[(0, "Zeichnung"), (1, "Konturen"), (2, "Mittellinie")],
-    &[(3, "Schraffur"), (4, "Wellen"), (5, "Punkte")],
-    &[(6, "Flowfield")],
+/// In der Reihenfolge von [`crate::gallery::KINDS`]
+pub const METHODS: [&str; 14] = [
+    "Zeichnung",
+    "Konturen",
+    "Mittellinie",
+    "Schraffur",
+    "Wellen",
+    "Punkte",
+    "Flowfield",
+    "Spirale",
+    "Raster",
+    "Relief",
+    "Schlaufen",
+    "Netz",
+    "Kacheln",
+    "Buchstaben",
 ];
+pub const SETTINGS: &str = "Einstellungen";
+pub const SPIRAL_KIND: [(bool, &str); 2] = [(false, "Spirale"), (true, "Ringe")];
+pub const CENTER: &str = "Mittelpunkt";
+pub const SHAPES: [(Shape, &str); 4] = [
+    (Shape::Circle, "Kreis"),
+    (Shape::Square, "Quadrat"),
+    (Shape::Triangle, "Dreieck"),
+    (Shape::Cross, "Kreuz"),
+];
+pub const SHAPE_SIZE: &str = "Größe";
+pub const SHAPE_FILL: &str = "Füllen";
+pub const RELIEF_HEIGHT: &str = "Höhe";
+pub const RELIEF_SMOOTH: &str = "Abrunden";
+pub const RELIEF_INVERT: &str = "Helles anheben";
+pub const PITCH: &str = "Schlaufenabst.";
+pub const MESH_STYLES: [(mesh::Style, &str); 3] = [
+    (mesh::Style::Triangles, "Dreiecke"),
+    (mesh::Style::Cells, "Zellen"),
+    (mesh::Style::Tree, "Baum"),
+];
+pub const TILE_STYLES: [(tiles::Style, &str); 2] = [
+    (tiles::Style::Curve, "Endloslinie"),
+    (tiles::Style::Squares, "Quadrate"),
+];
+pub const TILE_SIZE: &str = "Kleinste";
+pub const EFFECTS: &str = "Effekte";
+pub const DARK_FROM: &str = "Dunkel ab";
+pub const DARK_TO: &str = "Dunkel bis";
+pub const ADD_CONTOURS: &str = "Konturen dazu";
+pub const CROP_SHAPE: &str = "Zuschnitt";
+pub const CROPS: [(Crop, &str); 3] = [
+    (Crop::None, "Eckig"),
+    (Crop::Rounded, "Rund"),
+    (Crop::Ellipse, "Ellipse"),
+];
+pub const FRAME: &str = "Rahmen";
+pub const WOBBLE: &str = "Zittern";
+pub const WOBBLE_LENGTH: &str = "Zitterlänge";
+pub const DASH: &str = "Strichlänge";
+pub const GAP_LENGTH: &str = "Lücke";
+pub const EFFECTS_RESET: &str = "Effekte zurücksetzen";
 pub const SMOOTH: &str = "Linien glätten";
 pub const STRENGTH: &str = "Stärke";
 pub const OUTLINE: &str = "Umrisse";
@@ -166,12 +223,20 @@ pub const PRESET: &str = "Vorlage";
 pub const PRESETS: &str = "Die Datei mit den Vorlagen";
 pub const PRESET_OWN: &str = "Eigene Werte";
 pub const PRESET_ADD: &str = "Als Vorlage speichern";
-pub const PRESET_NAMES: [&str; 5] = [
+pub const PRESET_NAMES: [&str; 13] = [
     "Standard",
     "Porträt fein",
     "Skizze schnell",
     "Nur Umrisse",
     "Kupferstich",
+    "Schallplatte",
+    "Zeitungsdruck",
+    "Bergkette",
+    "Gekritzel",
+    "Low Poly",
+    "Buntglas",
+    "Eine Linie",
+    "Schreibmaschine",
 ];
 pub const ZOOM_IN: &str = "Vergrößern";
 pub const ZOOM_OUT: &str = "Verkleinern";

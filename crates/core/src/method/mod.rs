@@ -3,9 +3,17 @@
 pub mod centerline;
 pub mod contour;
 pub mod dots;
+pub mod effects;
 pub mod flow;
+pub mod halftone;
 pub mod hatch;
+pub mod letters;
+pub mod loops;
+pub mod mesh;
+pub mod relief;
 pub mod sketch;
+pub mod spiral;
+pub mod tiles;
 pub mod waves;
 
 use crate::geom::{Point, Polyline, length, pt};
@@ -23,6 +31,13 @@ pub enum Method {
     Waves(waves::Params),
     Dots(dots::Params),
     Flow(flow::Params),
+    Spiral(spiral::Params),
+    Halftone(halftone::Params),
+    Relief(relief::Params),
+    Loops(loops::Params),
+    Mesh(mesh::Params),
+    Tiles(tiles::Params),
+    Letters(letters::Params),
 }
 
 impl Method {
@@ -48,14 +63,36 @@ impl Method {
                 p.wavelength = mm(3.2, 0.5, 10.0);
             }
             Self::Flow(p) => p.spacing = mm(1.6, 0.3, 5.0),
-            Self::Contour(_) | Self::Centerline(_) | Self::Dots(_) => {}
+            Self::Spiral(p) => {
+                p.spacing = mm(5.0, 0.5, 10.0);
+                p.wavelength = mm(3.2, 0.5, 10.0);
+            }
+            Self::Halftone(p) => {
+                p.spacing = mm(5.0, 0.5, 20.0);
+                p.line = mm(1.0, 0.1, 5.0);
+            }
+            Self::Relief(p) => p.spacing = mm(4.0, 0.3, 10.0),
+            Self::Loops(p) => {
+                p.spacing = mm(6.0, 0.5, 15.0);
+                p.pitch = mm(1.6, 0.2, 5.0);
+            }
+            Self::Tiles(p) => p.spacing = mm(2.0, 0.3, 10.0),
+            Self::Contour(_)
+            | Self::Centerline(_)
+            | Self::Dots(_)
+            | Self::Mesh(_)
+            | Self::Letters(_) => {}
         }
     }
 
     pub fn has_spacing(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::Sketch(_) | Self::Hatch(_) | Self::Waves(_) | Self::Flow(_)
+            Self::Contour(_)
+                | Self::Centerline(_)
+                | Self::Dots(_)
+                | Self::Mesh(_)
+                | Self::Letters(_)
         )
     }
 }
@@ -68,6 +105,8 @@ pub struct Preset {
     pub smooth: crate::smooth::Settings,
     /// Abstände an die Strichbreite anpassen
     pub fit: bool,
+    #[serde(default)]
+    pub effects: effects::Effects,
 }
 
 impl Default for Method {
@@ -148,6 +187,19 @@ impl Field<'_> {
         let (x, y) = (p.x + s.x / 2.0, s.y / 2.0 - p.y);
         self.gray.sample(x / self.mm_per_px, y / self.mm_per_px)
     }
+    /// 0 weiß, 1 schwarz
+    pub(crate) fn darkness(&self, p: Point) -> f64 {
+        1.0 - f64::from(self.brightness(p))
+    }
+    /// Mittel über ein Quadrat um `p`
+    pub(crate) fn mean_darkness(&self, p: Point, side: f64) -> f64 {
+        let n = ((side / self.mm_per_px).ceil() as i32).clamp(2, 12);
+        let at = |k: i32| ((f64::from(k) + 0.5) / f64::from(n) - 0.5) * side;
+        let sum: f64 = (0..n * n)
+            .map(|k| self.darkness(p + pt(at(k % n), at(k / n))))
+            .sum();
+        sum / f64::from(n * n)
+    }
 }
 
 pub fn run(method: &Method, field: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
@@ -160,6 +212,13 @@ pub fn run(method: &Method, field: &Field, ctl: &Control) -> Result<Vec<Polyline
         Method::Waves(p) => waves::run(p, field, ctl),
         Method::Dots(p) => dots::run(p, field, ctl),
         Method::Flow(p) => flow::run(p, field, ctl),
+        Method::Spiral(p) => spiral::run(p, field, ctl),
+        Method::Halftone(p) => halftone::run(p, field, ctl),
+        Method::Relief(p) => relief::run(p, field, ctl),
+        Method::Loops(p) => loops::run(p, field, ctl),
+        Method::Mesh(p) => mesh::run(p, field, ctl),
+        Method::Tiles(p) => tiles::run(p, field, ctl),
+        Method::Letters(p) => letters::run(p, field, ctl),
     }
 }
 
@@ -191,11 +250,9 @@ pub fn simplify(line: &[Point], tol: f64) -> Polyline {
     kept.map(|(p, _)| *p).collect()
 }
 
-/// Schneidet Linien dort auf, wo `keep` 0 ist. Kurze Reste entfallen.
-pub(crate) fn clip(lines: Vec<Polyline>, keep: &Field) -> Vec<Polyline> {
+/// Behält nur, was `open` erlaubt, geprüft alle `step` mm. Kurze Reste entfallen.
+pub(crate) fn clip(lines: Vec<Polyline>, step: f64, open: impl Fn(Point) -> bool) -> Vec<Polyline> {
     const LEAST: f64 = 0.8;
-    let step = (keep.mm_per_px * 0.5).clamp(0.05, 0.5);
-    let open = |p: Point| keep.brightness(p) > 0.5;
     let mut out = Vec::new();
     for line in lines {
         let Some(&first) = line.first() else {
@@ -238,6 +295,92 @@ pub(crate) fn drop_short(lines: &mut Vec<Polyline>, min: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neue_verfahren_folgen_der_helligkeit() {
+        let all = [
+            Method::Spiral(spiral::Params {
+                skip_white: true,
+                ..Default::default()
+            }),
+            Method::Spiral(spiral::Params {
+                skip_white: true,
+                rings: true,
+                ..Default::default()
+            }),
+            Method::Halftone(halftone::Params::default()),
+            Method::Halftone(halftone::Params {
+                fill: true,
+                shape: halftone::Shape::Square,
+                ..Default::default()
+            }),
+            Method::Relief(relief::Params {
+                skip_white: true,
+                ..Default::default()
+            }),
+            Method::Loops(loops::Params::default()),
+            Method::Mesh(mesh::Params::default()),
+            Method::Mesh(mesh::Params {
+                style: mesh::Style::Cells,
+                ..Default::default()
+            }),
+            Method::Mesh(mesh::Params {
+                style: mesh::Style::Tree,
+                ..Default::default()
+            }),
+            Method::Tiles(tiles::Params::default()),
+            Method::Tiles(tiles::Params {
+                style: tiles::Style::Squares,
+                ..Default::default()
+            }),
+            Method::Letters(letters::Params::default()),
+        ];
+        // Oben weiß, unten von links nach rechts immer dunkler
+        let gray = Gray::new(160, 120, |x, y| match (x, y) {
+            (_, 0..60) => 1.0,
+            (0..80, _) => 0.7,
+            _ => 0.1,
+        });
+        let f = Field {
+            gray: &gray,
+            mm_per_px: 0.5,
+        };
+        for m in all {
+            let lines = run(&m, &f, &Control::default()).unwrap();
+            assert_eq!(lines, run(&m, &f, &Control::default()).unwrap());
+            let (mut light, mut dark, mut white) = (0.0, 0.0, 0.0);
+            for l in &lines {
+                for p in l {
+                    assert!(p.x.abs() <= 40.0001 && p.y.abs() <= 30.0001, "{m:?} {p:?}");
+                }
+                for w in l.windows(2) {
+                    let c = (w[0] + w[1]) * 0.5;
+                    let part = match (c.x, c.y) {
+                        (_, 14.0..) => &mut white,
+                        (..0.0, _) => &mut light,
+                        _ => &mut dark,
+                    };
+                    *part += w[0].dist(w[1]);
+                }
+            }
+            if !matches!(m, Method::Relief(_)) {
+                assert!(dark > 1.2 * light && light > 0.0, "{m:?} {light} {dark}");
+                assert_eq!(white, 0.0, "{m:?}");
+            }
+            assert!(!lines.is_empty(), "{m:?}");
+            // Ganz weiß heißt leer, winzige Bilder dürfen nichts umwerfen.
+            for (w, h, v) in [(50, 40, 1.0), (1, 1, 0.0), (3, 90, 0.2)] {
+                let gray = Gray::new(w, h, |_, _| v);
+                let f = Field {
+                    gray: &gray,
+                    mm_per_px: 0.5,
+                };
+                let lines = run(&m, &f, &Control::default()).unwrap();
+                assert!(v < 1.0 || lines.is_empty(), "{m:?}");
+                assert!(lines.iter().flatten().all(|p| p.is_finite()));
+            }
+        }
+    }
 
     #[test]
     fn vereinfachen_haelt_die_toleranz() {

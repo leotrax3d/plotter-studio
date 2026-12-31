@@ -13,7 +13,7 @@ const SCALE: f32 = 20.0;
 const ABOVE: f32 = 46.0;
 const BELOW: f32 = 22.0;
 /// Platz für die Skala links
-const AXIS: f32 = 30.0;
+const AXIS: f32 = 58.0;
 
 /// Doppelklick nimmt wieder den Wert des Druckers.
 pub fn depth(app: &mut Studio, ui: &mut Ui) {
@@ -25,10 +25,13 @@ pub fn depth(app: &mut Studio, ui: &mut Ui) {
             z.max_press(&profile)
         };
         let deepest = app.project.pens.iter().map(max).fold(1.0, f64::max).ceil() as f32;
-        let size = vec2(ui.available_width(), ABOVE + deepest * SCALE + BELOW);
+        // Höhe der Spitze bei Leerfahrten, sehr große Werte nur angedeutet
+        let lift = (profile.lift() as f32).clamp(0.0, 4.0) * SCALE;
+        let above = ABOVE.max(lift + 14.0);
+        let size = vec2(ui.available_width(), above + deepest * SCALE + BELOW);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let p = ui.painter().with_clip_rect(rect);
-        let top = rect.top() + ABOVE;
+        let top = rect.top() + above;
         let small = FontId::proportional(10.5);
 
         let sheet = Rect::from_min_max(
@@ -48,6 +51,21 @@ pub fn depth(app: &mut Studio, ui: &mut Ui) {
             let at = pos2(sheet.left() - 5.0, y);
             p.text(at, Align2::RIGHT_CENTER, label, small.clone(), theme::MUTED);
         }
+
+        let y = top - lift;
+        let dashes = Shape::dashed_line(
+            &[pos2(sheet.left(), y), pos2(sheet.right(), y)],
+            Stroke::new(1.0, theme::TRAVEL),
+            5.0,
+            4.0,
+        );
+        p.text(
+            pos2(sheet.left() - 5.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{} {}", text::TRAVEL_HEIGHT, text::depth(profile.lift())),
+            small.clone(),
+            theme::TRAVEL,
+        );
 
         let n = app.project.pens.len().max(1);
         let w = sheet.width() / n as f32;
@@ -129,6 +147,8 @@ pub fn depth(app: &mut Studio, ui: &mut Ui) {
                 );
             }
         }
+        // Über den Stiften, sonst verdecken sie die Linie.
+        p.extend(dashes);
     });
     if changed {
         app.touch();

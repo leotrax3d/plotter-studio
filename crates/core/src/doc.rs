@@ -3,6 +3,7 @@
 use crate::fill::{Area, Fill};
 use crate::font::Text;
 use crate::geom::{Placement, Point, Polyline, Rect, bounds, pt};
+use crate::method::effects::Effects;
 use crate::method::{Cancelled, Control, Field, Method, clip, run};
 use crate::optimize;
 use crate::profile::Profile;
@@ -123,6 +124,8 @@ pub struct ImageSource {
     /// Abstände an die Strichbreite anpassen
     #[serde(default)]
     pub fit: bool,
+    #[serde(default)]
+    pub effects: Effects,
     /// Mit dem Pinsel ausgeblendet oder verdichtet
     #[serde(default)]
     pub mask: Option<Arc<Mask>>,
@@ -227,12 +230,14 @@ impl ImageSource {
                 Ok(())
             })?;
         }
+        lines = self.effects.apply(lines, &field, ctl)?;
         if let Some(keep) = p.keep.as_ref().filter(|_| !dots) {
             let keep = Field {
                 gray: keep,
                 mm_per_px: self.mm_per_px,
             };
-            lines = clip(lines, &keep);
+            let step = (keep.mm_per_px * 0.5).clamp(0.05, 0.5);
+            lines = clip(lines, step, |p| keep.brightness(p) > 0.5);
         }
         Ok(Generated {
             lines,
@@ -248,6 +253,7 @@ impl ImageSource {
                 != (other.adjust, other.method, other.mm_per_px)
             || self.split != other.split
             || self.smooth != other.smooth
+            || self.effects != other.effects
             || self.mask.as_ref().map(Arc::as_ptr) != other.mask.as_ref().map(Arc::as_ptr)
     }
 }
@@ -269,6 +275,7 @@ impl Layer {
             split: None,
             smooth: smooth::Settings::default(),
             fit: true,
+            effects: Effects::default(),
             mask: None,
         });
         layer

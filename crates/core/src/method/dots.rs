@@ -31,8 +31,15 @@ impl Default for Params {
     }
 }
 
-pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
-    let count = p.count.clamp(1, 100_000) as usize;
+/// Verteilt Punkte nach Helligkeit. `share` ist der Anteil am ganzen Fortschritt.
+pub(crate) fn scatter(
+    count: usize,
+    rounds: u32,
+    seed: u32,
+    f: &Field,
+    ctl: &Control,
+    share: f32,
+) -> Result<Vec<Point>, Cancelled> {
     let size = f.size();
     // Rechenraster: fein genug für die Punktzahl, unabhängig von der Bildgröße
     let step = (size.x * size.y / (count as f64 * 24.0).max(120_000.0)).sqrt();
@@ -58,7 +65,7 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
             sum
         })
         .collect();
-    let mut random = Random::new(p.seed);
+    let mut random = Random::new(seed);
     let mut points: Vec<Point> = (0..count)
         .map(|_| {
             let r = random.next() * sum;
@@ -68,10 +75,9 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
         })
         .collect();
 
-    let share = if p.connect { 0.5 } else { 1.0 };
-    for round in 0..p.rounds {
+    for round in 0..rounds {
         ctl.check()?;
-        ctl.set_progress(share * round as f32 / p.rounds as f32);
+        ctl.set_progress(share * round as f32 / rounds as f32);
         let grid = Ends::from_points(points.clone());
         let nearest: Vec<usize> = samples
             .par_iter()
@@ -91,7 +97,17 @@ pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancel
     for q in &mut points {
         *q = pt(q.x.clamp(-half.x, half.x), q.y.clamp(-half.y, half.y));
     }
+    Ok(points)
+}
 
+pub fn run(p: &Params, f: &Field, ctl: &Control) -> Result<Vec<Polyline>, Cancelled> {
+    let count = p.count.clamp(1, 100_000) as usize;
+    let share = if p.connect { 0.5 } else { 1.0 };
+    let points = scatter(count, p.rounds, p.seed, f, ctl, share)?;
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let half = f.size() * 0.5;
     if p.connect {
         let dots = points.into_iter().map(|q| vec![q]).collect();
         // Großzügige Grenze: Meist ist die Suche vorher fertig und das Ergebnis wiederholbar.
