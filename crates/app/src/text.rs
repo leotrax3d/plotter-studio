@@ -5,6 +5,7 @@ use eframe::egui::Key;
 use plotter_core::calib::Step;
 use plotter_core::font::Font;
 use plotter_core::gcode::check::IssueKind;
+use plotter_core::profile::HeightMode;
 use plotter_core::raster::Brush;
 use plotter_core::raster::ImageError;
 use plotter_core::store::LoadError;
@@ -256,6 +257,12 @@ pub const HEIGHTS: &str = "Stifthöhen";
 pub const CONTACT: &str = "Kontakt Z";
 pub const PRESS: &str = "Andruck";
 pub const LIFT: &str = "Abheben";
+pub const GAP: &str = "Abstand";
+pub const HEIGHT_MODES: [(HeightMode, &str); 3] = [
+    (HeightMode::Fixed, "Fest"),
+    (HeightMode::Manual, "Einstellen"),
+    (HeightMode::Touch, "Antasten"),
+];
 pub const SPRING: &str = "Federweg";
 pub const CHANGE: &str = "Kassettenwechsel";
 pub const NOZZLE: &str = "Düse";
@@ -553,9 +560,9 @@ pub fn issue(k: &IssueKind) -> String {
         K::NoHoming => "Vor der ersten Fahrt fehlt ein vollständiges G28.".into(),
         K::TimeoutNotDisabled => "Vor dem Warten fehlt M84 S0. Sonst könnten die Motoren abschalten und der Nullpunkt ginge verloren.".into(),
         K::MotorsOff => "Die Motoren werden abgeschaltet, bevor alles fertig ist. M84 darf erst nach dem Abnehmen der Kassette kommen.".into(),
-        K::PauseCount { expected, found } => format!("Es sind {found} Bedienhinweise (M0) statt {expected}. Nötig ist einer pro Stift und einer zum Abnehmen."),
+        K::PauseCount { expected, found } => format!("Es sind {found} Bedienhinweise (M0) statt {expected}. Es darf keiner fehlen und keiner dazukommen."),
         K::PauseTooLow { z, min } => format!("Beim Kassettenwechsel steht das Bett bei Z {} statt mindestens Z {}.", number(*z, 1), number(*min, 1)),
-        K::PauseWrongPlace => "Der Kassettenwechsel findet nicht an der eingestellten Wechselposition statt.".into(),
+        K::PauseWrongPlace => "Ein Bedienhinweis kommt nicht an der vorgesehenen Position.".into(),
         K::MoveAfterEnd => "Nach dem Abnehmen der Kassette darf keine Fahrt mehr kommen.".into(),
         K::NozzleOutside { x, y } => format!("Die Düse würde ihren Bereich verlassen (X {}, Y {}). Verschiebe oder verkleinere das Objekt.", number(*x, 1), number(*y, 1)),
         K::PenOutside { x, y } => format!("Der Stift würde die Zeichenfläche verlassen (X {}, Y {}). Verschiebe oder verkleinere das Objekt.", number(*x, 1), number(*y, 1)),
@@ -570,6 +577,7 @@ pub fn issue(k: &IssueKind) -> String {
         K::LinesDiffer => "Der G-Code zeichnet nicht genau die geplanten Linien. Prüfe, ob eine Vorlage zusätzliche Fahrten enthält.".into(),
         K::LiftTooSmall => "Der Stift wird weniger als 0,5 mm angehoben und würde schleifen. Erhöhe „Stift oben“.".into(),
         K::ChangeTooLow { min } => format!("Zum Wechseln muss das Bett mindestens auf Z {min:.0} abgesenkt werden."),
+        K::SpringTooShort { need } => format!("Zum Antasten braucht die Feder mindestens {} mm Weg. Sonst drückt der Stift ins Bett, wenn er nicht auslöst.", number(*need, 1)),
         K::BadSettings => "Die Maße im Druckerprofil ergeben keine gültige Zeichenfläche.".into(),
         K::OffPaper => "Einige Striche liegen neben dem Blatt.".into(),
     }

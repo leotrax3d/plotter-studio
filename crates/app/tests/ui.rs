@@ -113,6 +113,16 @@ fn einmessen_und_profil_merken() {
     h.get_by_label(text::CALIBRATE).click();
     settle(&mut h);
     assert_eq!(h.state().stage, Stage::Calibrate);
+    for label in ["Antasten", "Einstellen"] {
+        h.get_by_label(label).click();
+        settle(&mut h);
+        let e = h.state().current_export().unwrap();
+        assert!(!e.report.blocked(), "{:?}", e.report.issues);
+        assert_eq!(e.trace.strokes.len(), 3);
+        assert!(h.query_by_label(text::CAL_APPLY).is_none());
+    }
+    h.get_by_label("Fest").click();
+    settle(&mut h);
     let e = h.state().current_export().unwrap();
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
     assert_eq!(e.trace.strokes.len(), 13);

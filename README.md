@@ -56,6 +56,20 @@ Veröffentlichung an.
 Alle Höhen und der Stiftversatz stammen aus dem CAD und müssen vor dem ersten
 Zeichnen nachgemessen werden.
 
+## Stifthöhe
+
+Im Assistenten unter „Höhe“ oder im Druckerprofil:
+
+- **Einstellen** (Standard): Nach jedem Einsetzen fährt der Drucker auf die Fahrhöhe und
+  wartet. Den Stift im eingestellten Abstand über dem Papier festklemmen, dann weiter.
+- **Antasten**: Der Stift tastet das Papier selbst an, gefahren wird im eingestellten Abstand
+  darüber. Am Drucker noch nicht erprobt. Voraussetzungen: Die Kraft der Kassette läuft über
+  die Loadcell, und die Feder ist vorgespannt (nach Simulation ab etwa 70 g). Löst der Stift
+  nicht aus, fährt der Drucker weiter, bis die Düse aufsetzt. Beim ersten Mal
+  mit altem Stift testen und die Hand am Netzschalter lassen. Nach einem Abbruch während des
+  Antastens den Drucker aus- und einschalten, sonst bleibt der Tastpunkt verschoben.
+- **Fest**: einmal mit dem Strichtest eingemessen, ohne zusätzlichen Halt.
+
 ## Verwendete G-Code-Befehle
 
 Geprüft im Quellcode der Prusa-Firmware-Buddy 9.2.0 (`cf37f49`).
@@ -67,6 +81,8 @@ Geprüft im Quellcode der Prusa-Firmware-Buddy 9.2.0 (`cf37f49`).
 | `G90` | absolute Koordinaten |
 | `M84 S0` | Motor-Timeout aus. Der Wert gilt über den Druck hinaus |
 | `G28` | Homing, nur ohne Kassette |
+| `M851 X Y Z` | nur beim Antasten: verschiebt den Tastpunkt, danach sofort zurück auf 0 |
+| `G28 Z P` | nur beim Antasten: tastet Z mit dem Stift an. `P` lässt die Suche nach dem Stahlblech aus |
 | `G0`, `G1` | Fahrten, nur X, Y, Z und F |
 | `M400` | wartet auf das Ende der Bewegungen |
 | `M117` | Text in der Statuszeile |

@@ -39,6 +39,22 @@ pub const PRESS_BLOCK: f64 = 5.0;
 /// Tiefer darf die Düse mit eingesetzter Kassette nie.
 pub const MIN_Z: f64 = 1.0;
 
+/// So steht der Z-Wert, wenn der Stift das Papier angetastet hat. Die Firmware fährt nach dem
+/// Homing von selbst auf Z 2 (`Z_AFTER_PROBING`). Mit genau diesem Wert bewegt sie sich nicht.
+pub const TOUCH_Z: f64 = 2.0;
+
+/// Woher die Höhe der Stiftspitze kommt
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HeightMode {
+    /// Einmal eingemessener Wert
+    Fixed,
+    /// Der Drucker fährt auf „Stift oben“, der Stift wird in der Kassette darauf eingestellt.
+    #[default]
+    Manual,
+    /// Der Stift tastet das Papier über die Loadcell an.
+    Touch,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -57,6 +73,9 @@ pub struct Profile {
     pub press: f64,
     /// „Stift oben“ liegt so weit über dem Kontaktpunkt
     pub lift: f64,
+    pub height: HeightMode,
+    /// „Stift oben“ über dem Papier, wenn die Höhe bei jedem Einsetzen neu entsteht
+    pub gap: f64,
     /// Wechselposition der Düse
     pub change_pos: Point,
     pub change_z: f64,
@@ -87,6 +106,8 @@ impl Default for Profile {
             contact_z: 4.0,
             press: 1.0,
             lift: 3.0,
+            height: HeightMode::default(),
+            gap: 1.0,
             change_pos: pt(125.0, 60.0),
             change_z: 60.0,
             draw_speed: 40.0,
@@ -103,10 +124,28 @@ impl Default for Profile {
 
 impl Profile {
     pub fn z_down(&self) -> f64 {
-        self.contact_z - self.press
+        self.contact() - self.press
     }
     pub fn z_up(&self) -> f64 {
-        self.contact_z + self.lift
+        self.contact() + self.lift()
+    }
+    /// Z-Wert im G-Code, bei dem die Spitze das Papier berührt
+    pub fn contact(&self) -> f64 {
+        match self.height {
+            HeightMode::Touch => TOUCH_Z,
+            _ => self.contact_z,
+        }
+    }
+    pub fn lift(&self) -> f64 {
+        match self.height {
+            HeightMode::Fixed => self.lift,
+            _ => self.gap,
+        }
+    }
+    /// Kleinster erlaubter Z-Wert. Beim Antasten zählt Z ab dem Papier, die Düse ist dann
+    /// um den Überstand des Stifts höher. Unter 0 fährt die Firmware nie.
+    pub fn min_z(&self) -> f64 {
+        (MIN_Z - (self.contact_z - self.contact())).max(0.0)
     }
     pub fn bed(&self) -> Rect {
         Rect::new(0.0, 0.0, self.bed_w, self.bed_h)

@@ -12,7 +12,7 @@ use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollA
 use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
 use plotter_core::method::{Method, Preset, centerline, contour, dots, flow, hatch, sketch, waves};
-use plotter_core::profile::Profile;
+use plotter_core::profile::{HeightMode, Profile};
 use plotter_core::raster::{Adjust, Threshold};
 
 fn bar(margin: i8) -> Frame {
@@ -1387,9 +1387,13 @@ fn machine(p: &mut Profile, ui: &mut Ui) -> bool {
         });
     });
     section(ui, text::HEIGHTS, |ui| {
+        segments(ui, &mut p.height, &text::HEIGHT_MODES);
         value(ui, text::CONTACT, &mut p.contact_z, 0.0..=50.0, &FINE);
         value(ui, text::PRESS, &mut p.press, 0.0..=10.0, &FINE);
-        value(ui, text::LIFT, &mut p.lift, 0.0..=50.0, &FINE);
+        match p.height {
+            HeightMode::Fixed => value(ui, text::LIFT, &mut p.lift, 0.0..=50.0, &FINE),
+            _ => value(ui, text::GAP, &mut p.gap, 0.5..=5.0, &FINE),
+        };
         value(ui, text::SPRING, &mut p.spring_travel, 0.0..=20.0, &FINE);
         row(ui, text::RESULT, |ui| {
             ui.label(text::heights(p.z_down(), p.z_up()))

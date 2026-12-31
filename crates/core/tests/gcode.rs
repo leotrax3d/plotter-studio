@@ -4,7 +4,7 @@ use plotter_core::doc::{Pen, PenJob, Plan, Project};
 use plotter_core::gcode::check::{IssueKind, Report, Severity};
 use plotter_core::gcode::{Export, export, inspect, parse};
 use plotter_core::geom::{Polyline, Rect, pt};
-use plotter_core::profile::Profile;
+use plotter_core::profile::{HeightMode, Profile};
 
 fn jobs() -> Vec<PenJob> {
     let wave: Polyline = (0..200)
@@ -73,7 +73,8 @@ fn kein_homing_nach_dem_ersten_hinweis() {
     let homing = |c: &parse::Command| c.is('G', 28) || c.is('G', 29);
     assert!(cmds[..first].iter().any(homing));
     assert!(!cmds[first..].iter().any(homing));
-    assert_eq!(cmds.iter().filter(|c| c.is('M', 0)).count(), 3);
+    // Je Stift einsetzen und einstellen, am Ende abnehmen
+    assert_eq!(cmds.iter().filter(|c| c.is('M', 0)).count(), 5);
     assert!(cmds[first].raw.contains("kalt") && cmds[first].raw.contains("Gruen"));
 }
 
@@ -323,7 +324,7 @@ fn testlauf_vor_dem_ersten_strich() {
         .iter()
         .filter(|c| c.is('M', 0))
         .count();
-    assert_eq!(pauses, 4);
+    assert_eq!(pauses, 6);
     let pens: Vec<_> = e.trace.strokes.iter().map(|s| s.pen).collect();
     assert_eq!(pens, [0, 0, 0, 1]);
     // Bis zum zweiten Hinweis bleibt der Stift oben.
@@ -416,4 +417,83 @@ fn rest_ab_einer_stelle() {
     let at = e.trace.time_at(w.points[80], 1.0).unwrap();
     assert!((at - w.times[80]).abs() < 0.05);
     assert!(e.trace.time_at(pt(240.0, 5.0), 1.0).is_none());
+}
+
+fn with_height(height: HeightMode) -> Profile {
+    Profile {
+        height,
+        ..Profile::default()
+    }
+}
+
+#[test]
+fn stift_wird_auf_fahrhoehe_eingestellt() {
+    let p = with_height(HeightMode::Manual);
+    let e = run(&p, &jobs());
+    assert_eq!(e.report.issues, vec![], "{}", e.gcode);
+    // Kontakt Z 4, Abstand 1: Der Drucker wartet auf Z 5, gezeichnet wird auf Z 3.
+    assert_eq!((p.z_up(), p.z_down()), (5.0, 3.0));
+    assert_eq!(e.gcode.matches("festklemmen").count(), 2);
+    let pens: Vec<_> = e.trace.strokes.iter().map(|s| s.pen).collect();
+    assert_eq!(pens, [0, 0, 0, 1]);
+    // Auf falscher Höhe oder ohne den Hinweis ist die Datei gesperrt.
+    let bad = e.gcode.replacen("G1 Z5 ", "G1 Z6 ", 1);
+    assert_ne!(bad, e.gcode);
+    let r = inspect(&p, &jobs(), None, &bad).0;
+    assert!(has(&r, |i| matches!(i, IssueKind::PauseWrongPlace)));
+    let fixed = run(&with_height(HeightMode::Fixed), &jobs());
+    assert_eq!(fixed.report.issues, vec![]);
+    let r = inspect(&p, &jobs(), None, &fixed.gcode).0;
+    assert!(has(&r, |i| matches!(i, IssueKind::PauseCount { .. })));
+}
+
+#[test]
+fn stift_tastet_das_papier_an() {
+    let p = with_height(HeightMode::Touch);
+    let paper = Some(Rect::new(20.0, 10.0, 230.0, 158.0));
+    let e = export(&p, &jobs()[..1], paper, "2026-01-01");
+    assert_eq!(e.report.issues, vec![], "{}", e.gcode);
+    // Stift vorne rechts auf dem Blatt (226, 14), Düse also bei (214, 53)
+    let touch = "M851 X26 Y-43 Z-2\nG28 Z P\nM851 X0 Y0 Z0\nG1 Z3 ";
+    assert!(e.gcode.contains(touch), "{}", e.gcode);
+
+    let e = run(&p, &jobs());
+    assert_eq!(e.report.issues, vec![], "{}", e.gcode);
+    assert_eq!(e.gcode.matches("G28 Z P").count(), 2);
+    assert_eq!(e.trace.strokes.len(), 4);
+
+    let homing = |p: &Profile, gcode: &str| {
+        let r = inspect(p, &jobs(), None, gcode).0;
+        has(&r, |i| matches!(i, IssueKind::HomingAfterCassette))
+    };
+    let setup = e.gcode.lines().find(|l| l.starts_with("M851")).unwrap();
+    let block = format!("{setup}\nG28 Z P\nM851 X0 Y0 Z0\n");
+    for bad in [
+        // Ohne P tastet die Düse nach dem Stahlblech.
+        e.gcode.replacen("G28 Z P", "G28 Z", 1),
+        e.gcode.replacen("G28 Z P", "G28", 1),
+        // Tastpunkt verschoben, nicht zurückgesetzt oder gar nicht gesetzt
+        e.gcode.replacen(setup, "M851 X12 Y-39 Z-2", 1),
+        e.gcode.replacen("M851 X0 Y0 Z0\n", "", 1),
+        e.gcode.replacen(&format!("{setup}\n"), "", 1),
+        // Zur falschen Zeit
+        e.gcode
+            .replacen("; --- Ende", &format!("{block}; --- Ende"), 1),
+        format!("{}{block}", e.gcode),
+        format!("{}G28 Z P\n", e.gcode),
+    ] {
+        assert!(bad != e.gcode && homing(&p, &bad), "{bad}");
+    }
+    // Wer nicht antasten lässt, bekommt auch die vollständige Folge nicht durch.
+    assert!(homing(&with_height(HeightMode::Manual), &e.gcode));
+    assert!(homing(&with_height(HeightMode::Fixed), &e.gcode));
+    // Löst der Stift nicht aus, setzt die Düse auf. Bis dahin muss die Feder reichen.
+    let short = Profile {
+        spring_travel: 4.5,
+        ..p
+    };
+    assert!(has(&run(&short, &jobs()).report, |i| matches!(
+        i,
+        IssueKind::SpringTooShort { .. }
+    )));
 }

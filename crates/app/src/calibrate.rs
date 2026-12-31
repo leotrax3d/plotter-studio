@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText};
 use plotter_core::calib::{self, HeightTest, SQUARE, Step};
 use plotter_core::doc::{Pen, PenJob, Project};
 use plotter_core::geom::{Point, pt};
+use plotter_core::profile::HeightMode;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Calibration {
@@ -47,21 +48,35 @@ pub fn show(app: &mut Studio, ui: &mut egui::Ui) {
             height_settings(app, ui);
         }
     });
-    section(ui, text::CAL_EVALUATE, |ui| {
-        ui.label(text::cal_task(app.calibration.step));
-        match app.calibration.step {
-            Step::Height => height(app, ui),
-            Step::Offset => offset(app, ui),
-            Step::Border => {}
-            Step::Scale => scale(app, ui),
-        }
-    });
+    // Beim Einstellen und Antasten gibt es nichts auszuwerten.
+    let fixed = app.project.profile.height == HeightMode::Fixed;
+    if fixed || app.calibration.step != Step::Height {
+        section(ui, text::CAL_EVALUATE, |ui| {
+            ui.label(text::cal_task(app.calibration.step));
+            match app.calibration.step {
+                Step::Height => height(app, ui),
+                Step::Offset => offset(app, ui),
+                Step::Border => {}
+                Step::Scale => scale(app, ui),
+            }
+        });
+    }
     report(app, ui);
 }
 
 fn height_settings(app: &mut Studio, ui: &mut egui::Ui) {
+    let p = &mut app.project.profile;
+    let mut c = segments(ui, &mut p.height, &text::HEIGHT_MODES);
+    if p.height != HeightMode::Fixed {
+        c |= value(ui, text::GAP, &mut p.gap, 0.5..=5.0, &FINE);
+        c |= value(ui, text::PRESS, &mut p.press, 0.0..=5.0, &FINE);
+        if c {
+            app.touch();
+        }
+        return;
+    }
     let t = &mut app.calibration.test;
-    let mut c = value(ui, text::CAL_FROM, &mut t.above, 0.5..=10.0, &FINE);
+    c |= value(ui, text::CAL_FROM, &mut t.above, 0.5..=10.0, &FINE);
     c |= value(ui, text::CAL_TO, &mut t.below, 0.0..=4.0, &FINE);
     c |= value(ui, text::CAL_STEP, &mut t.step, 0.05..=1.0, &FINE);
     let z = t.heights(&app.project.profile);

@@ -8,10 +8,11 @@
 
 use super::coords::nozzle_to_pen;
 use super::parse::{Code, Command};
+use super::stops::{Stop, TOUCH_COMMAND, TOUCH_RESET, height_point, stops, touch_setup};
 use super::trace::{EPS, Move, PenZ, Stroke, Trace};
 use crate::doc::PenJob;
 use crate::geom::{Point, Rect, pt};
-use crate::profile::{MIN_Z, PRESS_WARN, Profile};
+use crate::profile::{HeightMode, PRESS_WARN, Profile};
 
 /// Längster Befehl, den die Firmware annimmt (`MAX_CMD_SIZE` 96 samt Nullbyte)
 const MAX_COMMAND: usize = 95;
@@ -66,6 +67,7 @@ pub enum IssueKind {
     // Einstellungen
     LiftTooSmall,
     ChangeTooLow { min: f64 },
+    SpringTooShort { need: f64 },
     BadSettings,
     OffPaper,
 }
@@ -138,21 +140,45 @@ pub struct CheckContext<'a> {
     pub planned: Vec<&'a PenJob>,
     /// Blatt, um vor Strichen daneben zu warnen
     pub paper: Option<Rect>,
+    /// Bedienhinweise in der erwarteten Reihenfolge
+    pub stops: Vec<Stop>,
 }
 
 impl<'a> CheckContext<'a> {
     pub fn for_jobs(profile: &'a Profile, jobs: &'a [PenJob], paper: Option<Rect>) -> Self {
+        let planned: Vec<&PenJob> = jobs.iter().collect();
         Self {
             profile,
+            stops: stops(profile, &planned),
             pen_z: jobs.iter().map(|j| PenZ::new(profile, &j.pen)).collect(),
-            planned: jobs.iter().collect(),
+            planned,
             paper,
         }
     }
 
-    /// Fährt der erste Stift vorab den Umriss ab?
-    pub fn probe(&self) -> bool {
-        self.planned.first().is_some_and(|j| j.probe.is_some())
+    /// Der Stift, der nach so vielen Hinweisen eingesetzt ist
+    fn pen_after(&self, pauses: usize) -> usize {
+        let changes = self.stops.iter().take(pauses);
+        let n = changes.filter(|s| s.changes_pen()).count();
+        n.saturating_sub(1).min(self.planned.len() - 1)
+    }
+
+    /// Ist `commands[i]` Teil des Antastens? Erlaubt ist nur die vollständige Folge, direkt
+    /// nach dem Einsetzen und mit den Werten dieses Stifts.
+    fn touching(&self, commands: &[Command], i: usize, pauses: usize) -> bool {
+        let last = pauses.checked_sub(1).and_then(|n| self.stops.get(n));
+        if self.profile.height != HeightMode::Touch || last != Some(&Stop::Change) {
+            return false;
+        }
+        let pen = self.planned[self.pen_after(pauses)];
+        let setup = touch_setup(height_point(self.profile, self.paper, pen));
+        let whole = [setup.as_str(), TOUCH_COMMAND, TOUCH_RESET];
+        (0..whole.len()).any(|at| {
+            let part = i
+                .checked_sub(at)
+                .and_then(|s| commands.get(s..s + whole.len()));
+            part.is_some_and(|p| p.iter().zip(whole).all(|(c, w)| c.raw == w))
+        })
     }
 }
 
@@ -189,7 +215,8 @@ fn check_settings(ctx: &CheckContext, r: &mut Report) {
         p.spring_travel,
         p.contact_z,
         p.press,
-        p.lift,
+        p.lift(),
+        p.gap,
         p.change_pos.x,
         p.change_pos.y,
         p.change_z,
@@ -205,8 +232,13 @@ fn check_settings(ctx: &CheckContext, r: &mut Report) {
         r.add(IssueKind::BadSettings, None, None);
     }
     // Zum Fahren muss die Spitze das Papier sicher verlassen.
-    if p.lift < 0.5 {
+    if p.lift() < 0.5 {
         r.add(IssueKind::LiftTooSmall, None, None);
+    }
+    // Löst der Stift nicht aus, setzt die Düse auf. Bis dahin muss die Feder nachgeben.
+    if p.height == HeightMode::Touch && p.spring_travel < p.contact_z + 1.0 {
+        let need = p.contact_z + 1.0;
+        r.add(IssueKind::SpringTooShort { need }, None, None);
     }
     if p.change_z < MIN_CHANGE_Z {
         r.add(IssueKind::ChangeTooLow { min: MIN_CHANGE_Z }, None, None);
@@ -214,7 +246,7 @@ fn check_settings(ctx: &CheckContext, r: &mut Report) {
 }
 
 fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &mut Report) {
-    let expected_pauses = ctx.planned.len() + 1 + usize::from(ctx.probe());
+    let expected_pauses = ctx.stops.len();
     let first_move = trace.moves.first().map_or(usize::MAX, |m| m.command);
     let (mut model, mut hotend_off, mut bed_off) = (false, false, false);
     let (mut absolute, mut homed, mut timeout_off) = (false, false, false);
@@ -265,7 +297,9 @@ fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &m
                 }
             }
             ('G', 28 | 29, 0) => {
-                if pauses > 0 {
+                if ctx.touching(commands, i, pauses) {
+                    // Der Stift tastet selbst an, X und Y bleiben gültig.
+                } else if pauses > 0 {
                     err(IssueKind::HomingAfterCassette);
                 } else if *num == 28 && words.is_empty() {
                     // Nur ein vollständiges G28 legt alle drei Achsen fest.
@@ -275,6 +309,7 @@ fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &m
                     err(IssueKind::HeatersNotOff);
                 }
             }
+            ('M', 851, 0) if ctx.touching(commands, i, pauses) => {}
             ('G', 90, 0) => absolute = true,
             ('G', 91, 0) => err(IssueKind::RelativeMode),
             ('M', 104 | 140, 0) => {
@@ -304,7 +339,8 @@ fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &m
                 if !timeout_off {
                     err(IssueKind::TimeoutNotDisabled);
                 }
-                check_pause(ctx, next_move.checked_sub(1).map(|n| &trace.moves[n]), c, r);
+                let last = next_move.checked_sub(1).map(|n| &trace.moves[n]);
+                check_pause(ctx, pauses, last, c, r);
             }
             ('M', 18 | 84, 0) => match words.as_slice() {
                 [('S', Some(v))] if *v == 0.0 => timeout_off = true,
@@ -354,13 +390,30 @@ fn check_commands(ctx: &CheckContext, commands: &[Command], trace: &Trace, r: &m
 }
 
 /// Bei jedem Hinweis muss das Bett unten sein und die Düse an der Wechselposition stehen.
-fn check_pause(ctx: &CheckContext, last: Option<&Move>, c: &Command, r: &mut Report) {
+/// Zum Einstellen der Höhe steht der Stift stattdessen genau auf „oben“ über dem Blatt.
+fn check_pause(
+    ctx: &CheckContext,
+    pauses: usize,
+    last: Option<&Move>,
+    c: &Command,
+    r: &mut Report,
+) {
     let p = ctx.profile;
     let Some(m) = last else {
         r.add(IssueKind::PauseWrongPlace, Some(c.line), None);
         return;
     };
     let at = Some(nozzle_to_pen(pt(m.to.x, m.to.y), p.offset)).filter(|p| p.is_finite());
+    if ctx.stops.get(pauses - 1) == Some(&Stop::Height) {
+        let pen = ctx.pen_after(pauses);
+        let n = height_point(p, ctx.paper, ctx.planned[pen]);
+        let off = pt(m.to.x, m.to.y).dist(n);
+        let dz = (m.to.z - ctx.pen_z[pen].up).abs();
+        if off.is_nan() || off > EPS || dz.is_nan() || dz > EPS {
+            r.add(IssueKind::PauseWrongPlace, Some(c.line), at);
+        }
+        return;
+    }
     if m.to.z.is_nan() || m.to.z < p.change_z - EPS {
         let kind = IssueKind::PauseTooLow {
             z: m.to.z,
@@ -419,7 +472,7 @@ fn check_move(ctx: &CheckContext, m: &Move, r: &mut Report) {
     }
 
     if m.to.z.is_finite() {
-        if m.to.z < MIN_Z - EPS {
+        if m.to.z < p.min_z() - EPS {
             r.add(IssueKind::TooLow { z: m.to.z }, line, at);
         }
         if m.to.z > p.z_max + EPS {

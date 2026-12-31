@@ -2,9 +2,10 @@
 
 use super::coords::nozzle_to_pen;
 use super::parse::Command;
+use super::stops::{HOME_POINT, Stop, TOUCH_COMMAND};
 use crate::doc::Pen;
 use crate::geom::{Point, Polyline, length, pt};
-use crate::profile::Profile;
+use crate::profile::{HeightMode, Profile, TOUCH_Z};
 
 /// Rundungsspielraum für Vergleiche von G-Code-Zahlen
 pub const EPS: f64 = 0.002;
@@ -21,9 +22,13 @@ pub struct PenZ {
 
 impl PenZ {
     pub fn new(p: &Profile, pen: &Pen) -> Self {
-        let z_offset = pen.z_offset;
+        let z_offset = match p.height {
+            // Jeder Stift misst sich selbst ein.
+            HeightMode::Touch => 0.0,
+            _ => pen.z_offset,
+        };
         Self {
-            contact: p.contact_z + z_offset,
+            contact: p.contact() + z_offset,
             down: p.z_down() + z_offset,
             up: p.z_up() + z_offset,
             offset: p.offset + pen.offset,
@@ -121,19 +126,18 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// `probe`: Nach dem ersten Hinweis folgt ein Testlauf mit eigenem Hinweis.
-    pub fn new(commands: &[Command], profile: &Profile, pen_z: &[PenZ], probe: bool) -> Self {
+    /// `stops`: welche Hinweise der Reihe nach erwartet werden
+    pub fn new(commands: &[Command], profile: &Profile, pen_z: &[PenZ], stops: &[Stop]) -> Self {
         let mut t = Trace {
             moves: moves(commands),
             offsets: pen_z.iter().map(|z| z.offset).collect(),
             ..Trace::default()
         };
         plan_times(&mut t.moves, profile.accel.max(1.0));
-        if probe {
-            // Der Hinweis nach dem Testlauf wechselt den Stift nicht.
-            for m in t.moves.iter_mut().filter(|m| m.pauses > 1) {
-                m.pauses -= 1;
-            }
+        // Nur ein Kassettenhinweis wechselt den Stift, Einstellen und Testlauf nicht.
+        let same: Vec<bool> = stops.iter().map(|s| !s.changes_pen()).collect();
+        for m in &mut t.moves {
+            m.pauses -= same.iter().take(m.pauses).filter(|s| **s).count();
         }
         t.collect_strokes(pen_z);
         t
@@ -260,11 +264,25 @@ fn moves(commands: &[Command]) -> Vec<Move> {
         z: f64::NAN,
     };
     let mut feed = f64::NAN;
+    let mut taster = pt(0.0, 0.0);
     let mut pauses = 0;
     let mut out = Vec::new();
     for (i, c) in commands.iter().enumerate() {
         if c.is('M', 0) || c.is('M', 1) {
             pauses += 1;
+        } else if c.is('M', 851) {
+            taster = pt(
+                c.word('X').unwrap_or(taster.x),
+                c.word('Y').unwrap_or(taster.y),
+            );
+        } else if c.raw == TOUCH_COMMAND {
+            // Nur Z: Die Firmware fährt zum festen Punkt, verschoben um den Taster.
+            let n = HOME_POINT - taster;
+            pos = Pos {
+                x: n.x,
+                y: n.y,
+                z: TOUCH_Z,
+            };
         } else if c.is('G', 28) || c.is('G', 29) {
             // Wo der Kopf danach genau steht, legt die Firmware fest.
             pos = Pos {

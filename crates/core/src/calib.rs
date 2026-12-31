@@ -2,7 +2,7 @@
 
 use crate::doc::{Pen, PenJob};
 use crate::geom::{Point, Polyline, pt};
-use crate::profile::{MIN_Z, Profile};
+use crate::profile::{HeightMode, MIN_Z, Profile};
 
 /// Kantenlänge des Quadrats für den Maßstab
 pub const SQUARE: f64 = 100.0;
@@ -74,6 +74,17 @@ pub fn jobs(step: Step, test: &HeightTest, profile: &Profile, pen: &Pen) -> Vec<
     });
     let area = profile.drawing_area();
     match step {
+        // Die Höhe entsteht beim Einsetzen, drei Striche zeigen, ob sie stimmt.
+        Step::Height if profile.height != HeightMode::Fixed => {
+            let c = area.center();
+            let line = |i| {
+                vec![
+                    c + pt(-20.0, f64::from(i) * 5.0),
+                    c + pt(20.0, f64::from(i) * 5.0),
+                ]
+            };
+            job.lines = (-1..=1).map(line).collect();
+        }
         Step::Height => {
             job.z = test.heights(profile);
             let gap = 6.0;
@@ -124,14 +135,27 @@ mod tests {
     #[test]
     fn alle_testdateien_sind_sicher() {
         for step in [Step::Height, Step::Offset, Step::Border, Step::Scale] {
-            let e = run(step, &Profile::default());
-            assert_eq!(e.report.issues, vec![], "{step:?}\n{}", e.gcode);
+            for height in [HeightMode::Fixed, HeightMode::Manual, HeightMode::Touch] {
+                let p = Profile {
+                    height,
+                    ..Profile::default()
+                };
+                let e = run(step, &p);
+                assert_eq!(e.report.issues, vec![], "{step:?}\n{}", e.gcode);
+            }
+        }
+    }
+
+    fn fixed() -> Profile {
+        Profile {
+            height: HeightMode::Fixed,
+            ..Profile::default()
         }
     }
 
     #[test]
     fn hoehe_beginnt_oben_und_geht_tiefer() {
-        let p = Profile::default();
+        let p = fixed();
         let e = run(Step::Height, &p);
         let z: Vec<f64> = e.trace.strokes.iter().map(|s| s.z).collect();
         assert_eq!(z.first(), Some(&6.0));
@@ -182,7 +206,7 @@ mod tests {
 
     #[test]
     fn falsche_hoehe_faellt_auf() {
-        let p = Profile::default();
+        let p = fixed();
         let jobs = jobs(Step::Height, &HeightTest::default(), &p, &Pen::default());
         let good = gcode::export(&p, &jobs, None, "").gcode;
         let bad = good.replacen("G1 Z5 ", "G1 Z3.1 ", 1);

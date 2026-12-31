@@ -5,6 +5,7 @@ pub mod check;
 pub mod coords;
 pub mod emit;
 pub mod parse;
+pub mod stops;
 pub mod thumb;
 pub mod trace;
 
@@ -32,9 +33,9 @@ pub struct Export {
 /// Erzeugt die Datei, liest sie wieder ein und prüft sie.
 pub fn export(profile: &Profile, jobs: &[PenJob], paper: Option<Rect>, date: &str) -> Export {
     // Erster Durchlauf nur, um die Dauer für den Kopf zu kennen.
-    let draft = emit::generate(profile, jobs, date, None);
+    let draft = emit::generate(profile, jobs, paper, date, None);
     let seconds = inspect(profile, jobs, paper, &draft).1.total_time();
-    let gcode = emit::generate(profile, jobs, date, Some(seconds));
+    let gcode = emit::generate(profile, jobs, paper, date, Some(seconds));
     let (report, trace) = inspect(profile, jobs, paper, &gcode);
     Export {
         gcode,
@@ -73,7 +74,7 @@ pub fn export_optimized(
     let mut raw = jobs.clone();
     add_marks(&mut raw);
     set_probe(&mut raw, plan.probe);
-    let text = emit::generate(profile, &raw, date, None);
+    let text = emit::generate(profile, &raw, plan.paper, date, None);
     let before = inspect(profile, &raw, plan.paper, &text).1.stats();
     drop(raw);
     let home = coords::nozzle_to_pen(profile.change_pos, profile.offset);
@@ -120,7 +121,7 @@ pub fn inspect(
 ) -> (Report, Trace) {
     let ctx = CheckContext::for_jobs(profile, jobs, paper);
     let commands = parse::parse(gcode);
-    let trace = Trace::new(&commands, profile, &ctx.pen_z, ctx.probe());
+    let trace = Trace::new(&commands, profile, &ctx.pen_z, &ctx.stops);
     let report = check::check(&ctx, &commands, &trace);
     (report, trace)
 }

@@ -1,9 +1,11 @@
 //! Schreibt G-Code aus Linien und Vorlagen.
 
 use super::coords::pen_to_nozzle;
+use super::stops::{TOUCH_COMMAND, TOUCH_RESET, height_point, touch_setup};
+use super::trace::PenZ;
 use crate::doc::PenJob;
 use crate::geom::{Point, Rect, pt};
-use crate::profile::Profile;
+use crate::profile::{HeightMode, Profile};
 use std::fmt::Write;
 
 /// Längster Farbname in Bedienhinweisen. Die Firmware nimmt höchstens 96 Zeichen je Befehl.
@@ -36,7 +38,7 @@ fn color_name(job: &PenJob) -> String {
 }
 
 /// Zahl mit höchstens drei Nachkommastellen, ohne überflüssige Nullen.
-fn num(v: f64) -> String {
+pub(super) fn num(v: f64) -> String {
     let s = format!("{v:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" { "0".into() } else { s.into() }
@@ -76,7 +78,13 @@ fn fill(template: &str, profile: &Profile, color: &str) -> String {
     out
 }
 
-pub fn generate(profile: &Profile, jobs: &[PenJob], date: &str, seconds: Option<f64>) -> String {
+pub fn generate(
+    profile: &Profile,
+    jobs: &[PenJob],
+    paper: Option<Rect>,
+    date: &str,
+    seconds: Option<f64>,
+) -> String {
     let mut g = String::new();
     let colors: Vec<String> = jobs.iter().map(color_name).collect();
     header(&mut g, profile, jobs, &colors, date, seconds);
@@ -89,6 +97,7 @@ pub fn generate(profile: &Profile, jobs: &[PenJob], date: &str, seconds: Option<
         };
         let _ = writeln!(g, "; --- Stift {}: {} ---", i + 1, colors[i]);
         g.push_str(&fill(template, profile, &colors[i]));
+        set_height(&mut g, profile, job, paper);
         if let Some(r) = job.probe.filter(|_| i == 0) {
             probe(&mut g, profile, job, &r);
         }
@@ -101,9 +110,49 @@ pub fn generate(profile: &Profile, jobs: &[PenJob], date: &str, seconds: Option<
     g
 }
 
+/// Stellt die Höhe eines frisch eingesetzten Stifts ein. Das Bett ist dabei noch unten.
+fn set_height(g: &mut String, p: &Profile, job: &PenJob, paper: Option<Rect>) {
+    let n = height_point(p, paper, job);
+    let up = num(PenZ::new(p, &job.pen).up);
+    let (fz, ft) = (feed(p.z_speed), feed(p.travel_speed));
+    let gap = num(p.gap);
+    match p.height {
+        HeightMode::Fixed => {}
+        HeightMode::Manual => {
+            let _ = write!(
+                g,
+                "; --- Stifthoehe ---
+G0 X{} Y{} F{ft}
+G1 Z{up} F{fz}
+M400
+M117 Stift einstellen
+M0 Stift {gap} mm ueber dem Papier festklemmen, dann weiter
+",
+                num(n.x),
+                num(n.y)
+            );
+        }
+        HeightMode::Touch => {
+            let setup = touch_setup(n);
+            let _ = write!(
+                g,
+                "; --- Stift tastet das Papier an ---
+{setup}
+{TOUCH_COMMAND}
+{TOUCH_RESET}
+G1 Z{up} F{fz}
+M400
+M117 Stifthoehe pruefen
+M0 Schwebt der Stift {gap} mm ueber dem Papier? Sonst abbrechen
+"
+            );
+        }
+    }
+}
+
 /// Fährt angehoben einmal außen herum und wartet dann an der Wechselposition.
 fn probe(g: &mut String, p: &Profile, job: &PenJob, r: &Rect) {
-    let up = num(p.z_up() + job.pen.z_offset);
+    let up = num(PenZ::new(p, &job.pen).up);
     let (fz, ft) = (feed(p.z_speed), feed(p.travel_speed));
     let slow = feed(p.travel_speed.min(60.0));
     let (a, b) = (r.min, r.max);
@@ -149,7 +198,7 @@ fn header(
     let _ = writeln!(
         g,
         "; Z: Kontakt {}, unten {}, oben {}, Wechsel {}",
-        num(p.contact_z),
+        num(p.contact()),
         num(p.z_down()),
         num(p.z_up()),
         num(p.change_z)
@@ -170,8 +219,8 @@ fn header(
 }
 
 fn draw(g: &mut String, profile: &Profile, job: &PenJob) {
-    let up = num(profile.z_up() + job.pen.z_offset);
-    let down = num(profile.z_down() + job.pen.z_offset);
+    let z = PenZ::new(profile, &job.pen);
+    let (up, down) = (num(z.up), num(z.down));
     let (fz, ft, fd) = (
         feed(profile.z_speed),
         feed(profile.travel_speed),
