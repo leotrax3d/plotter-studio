@@ -96,6 +96,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Plotter-Studio $GITHUB_REF_NAME" --notes-file packaging/release-notes.md
+      # A release published by hand stays as it is.
+      - run: gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" || gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Plotter-Studio $GITHUB_REF_NAME" --notes-file packaging/release-notes.md
         env:
           GH_TOKEN: ${{ github.token }}

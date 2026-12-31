@@ -10,7 +10,7 @@ Plotter-Studio turns images and vector graphics into G-code for a Prusa Core One
 
 Windows may show a SmartScreen warning because the program is not signed. The Linux files need glibc 2.35 or newer (Ubuntu 22.04 and later).
 
-## New in 0.2.0
+## New in 0.2
 
 - **English** interface, prompts and documentation
 - **Guided plotting:** numbered steps on the printer display, from taking out the cassette to the finished drawing
