@@ -27,12 +27,12 @@ Turns images and vector graphics into G-code for a Prusa Core One converted into
 ## Install
 
 - **Windows:** start `plotter-studio-windows-x86_64.exe`. No installation, no admin rights.
-- **Linux:** unpack the archive and start `plotter-studio`, or set it up for your own user
-  with `./install.sh`.
+- **Linux:** make `plotter-studio-linux-x86_64.AppImage` executable and start it. Or unpack the
+  archive and set it up for your own user with `./install.sh`.
 - **Build it yourself:** `cargo build --release -p plotter-studio`
 
-`.github/workflows/ci.yml` builds the programs on every push. A tag such as `v0.1.0` creates a
-release.
+`.github/workflows/ci.yml` builds the programs on every push. A tag such as `v0.2.0` creates a
+release with the notes from `packaging/release-notes.md`.
 
 ## Keys
 
