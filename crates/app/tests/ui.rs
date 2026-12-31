@@ -263,13 +263,15 @@ fn farbauszug_mit_stiftwechsel() {
     }
     let e = s.current_export().unwrap();
     assert!(!e.report.blocked(), "{:?}", e.report.issues);
-    // Rot ist heller und kommt zuerst, dazwischen wird gewechselt, gehomt nur einmal.
+    // Rot ist heller und kommt zuerst, dazwischen wird gewechselt. Ganz gehomt wird nur
+    // einmal, danach tastet jeder Stift für sich an.
     let (a, b) = (
         e.gcode.find("Rot einsetzen"),
         e.gcode.find("Schwarz einsetzen"),
     );
     assert!(a.is_some() && a < b, "{}", &e.gcode[..1500]);
-    assert_eq!(e.gcode.lines().filter(|l| l.starts_with("G28")).count(), 1);
+    let lines = |s: &str| e.gcode.lines().filter(|l| *l == s).count();
+    assert_eq!((lines("G28"), lines("G28 Z P")), (1, 2));
 }
 
 #[test]
@@ -680,6 +682,15 @@ fn bildschirmfotos() {
     for (name, color) in &text::PEN_COLORS[..3] {
         h.state_mut().project.add_pen((*name).into(), *color);
     }
+    for (pen, press) in h
+        .state_mut()
+        .project
+        .pens
+        .iter_mut()
+        .zip([1.0, 0.3, 1.6, 0.8])
+    {
+        pen.press = Some(press);
+    }
     h.state_mut().set_stage(Stage::Pens);
     shot(&mut h, "stifte.png");
     let mut h = app();
@@ -731,4 +742,26 @@ fn bildschirmfotos() {
     let mut h = app();
     h.state_mut().set_stage(Stage::Calibrate);
     shot(&mut h, "einmessen.png");
+}
+
+#[test]
+fn andruck_mit_der_maus_ziehen() {
+    let mut h = app();
+    for (name, color) in &text::PEN_COLORS[..2] {
+        h.state_mut().project.add_pen((*name).into(), *color);
+    }
+    h.state_mut().set_stage(Stage::Pens);
+    settle(&mut h);
+    let id = h.state().project.pens[1].id;
+    let label = format!("{} {}", text::DEPTH, h.state().project.pens[1].name);
+    let c = h.get_by_label(&label).rect().center();
+    drag(&mut h, &[(c.x, c.y), (c.x, c.y + 10.0), (c.x, c.y + 300.0)]);
+    settle(&mut h);
+    // Beim Antasten sind höchstens 2 mm erlaubt. Die anderen Stifte bleiben, wie sie sind.
+    let press: Vec<_> = h.state().project.pens.iter().map(|p| p.press).collect();
+    assert_eq!(press, [None, Some(2.0), None]);
+    assert_eq!(h.state().selected_pen, Some(id));
+    drag(&mut h, &[(c.x, c.y), (c.x, c.y - 10.0), (c.x, c.y - 300.0)]);
+    settle(&mut h);
+    assert_eq!(h.state().project.pens[1].press, Some(0.0));
 }

@@ -26,6 +26,9 @@ pub struct Pen {
     /// So weit neben dem Stiftversatz des Druckers sitzt die Spitze in dieser Kassette
     #[serde(default)]
     pub offset: Point,
+    /// So weit fährt der Stift unter den Kontaktpunkt, `None` wie im Druckerprofil
+    #[serde(default)]
+    pub press: Option<f64>,
 }
 
 impl Pen {
@@ -46,6 +49,7 @@ impl Default for Pen {
             speed: 40.0,
             z_offset: 0.0,
             offset: pt(0.0, 0.0),
+            press: None,
         }
     }
 }

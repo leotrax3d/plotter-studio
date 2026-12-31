@@ -7,10 +7,11 @@ use crate::widgets::{
     DEG, FINE, Icon, MM, MM_S, MM_S2, TIMES, check, icon, pair, row, section, segments, slider,
     swatch, toggle, tool, value, wide_button,
 };
-use crate::{calibrate, text, theme};
+use crate::{calibrate, depth::depth, text, theme};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Ui};
 use plotter_core::doc::Layer;
 use plotter_core::gcode::emit::format_duration;
+use plotter_core::gcode::trace::PenZ;
 use plotter_core::method::{Method, Preset, centerline, contour, dots, flow, hatch, sketch, waves};
 use plotter_core::profile::{HeightMode, Profile};
 use plotter_core::raster::{Adjust, Threshold};
@@ -465,6 +466,7 @@ pub fn right(app: &mut Studio, ui: &mut Ui) {
                 }
                 Stage::Pens => {
                     pens(app, ui);
+                    depth(app, ui);
                     pen(app, ui);
                 }
                 Stage::Preview => preview(app, ui),
@@ -1127,9 +1129,19 @@ fn pen(app: &mut Studio, ui: &mut Ui) {
             });
             changed |= value(ui, text::WIDTH, &mut p.width, 0.05..=20.0, &FINE);
             changed |= value(ui, text::SPEED, &mut p.speed, 1.0..=350.0, &MM_S);
+            let z = PenZ::new(&app.project.profile, p);
+            let mut press = z.press();
+            let max = z.max_press(&app.project.profile).max(press);
+            if value(ui, text::PRESS, &mut press, 0.0..=max, &FINE) {
+                p.press = Some(press);
+                changed = true;
+            }
             let v = [&mut p.offset.x, &mut p.offset.y];
             changed |= pair(ui, text::XY_CORRECTION, ["X", "Y"], v, -5.0..=5.0, &FINE);
-            changed |= value(ui, text::Z_CORRECTION, &mut p.z_offset, -5.0..=5.0, &FINE);
+            // Beim Antasten misst sich jeder Stift selbst ein.
+            if app.project.profile.height != HeightMode::Touch {
+                changed |= value(ui, text::Z_CORRECTION, &mut p.z_offset, -5.0..=5.0, &FINE);
+            }
         });
     }
     if changed {

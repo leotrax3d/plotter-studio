@@ -5,7 +5,7 @@ use super::parse::Command;
 use super::stops::{HOME_POINT, Stop, TOUCH_COMMAND};
 use crate::doc::Pen;
 use crate::geom::{Point, Polyline, length, pt};
-use crate::profile::{HeightMode, Profile, TOUCH_Z};
+use crate::profile::{HeightMode, PRESS_WARN, Profile, TOUCH_Z};
 
 /// Rundungsspielraum für Vergleiche von G-Code-Zahlen
 pub const EPS: f64 = 0.002;
@@ -29,10 +29,20 @@ impl PenZ {
         };
         Self {
             contact: p.contact() + z_offset,
-            down: p.z_down() + z_offset,
+            down: p.contact() - pen.press.unwrap_or(p.press) + z_offset,
             up: p.z_up() + z_offset,
             offset: p.offset + pen.offset,
         }
+    }
+
+    pub fn press(&self) -> f64 {
+        self.contact - self.down
+    }
+
+    /// Größter Andruck ohne Warnung und Sperre
+    pub fn max_press(&self, p: &Profile) -> f64 {
+        let spring = (p.press_limit() - 0.1).min(PRESS_WARN);
+        (self.contact - p.min_z()).min(spring).max(0.0)
     }
 }
 

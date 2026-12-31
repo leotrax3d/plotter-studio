@@ -60,15 +60,18 @@ Zeichnen nachgemessen werden.
 
 Im Assistenten unter „Höhe“ oder im Druckerprofil:
 
-- **Einstellen** (Standard): Nach jedem Einsetzen fährt der Drucker auf die Fahrhöhe und
+- **Einstellen**: Nach jedem Einsetzen fährt der Drucker auf die Fahrhöhe und
   wartet. Den Stift im eingestellten Abstand über dem Papier festklemmen, dann weiter.
-- **Antasten**: Der Stift tastet das Papier selbst an, gefahren wird im eingestellten Abstand
+- **Antasten** (Standard, bei jeder Datei nach jedem Einsetzen): Der Stift tastet das Papier selbst an, gefahren wird im eingestellten Abstand
   darüber. Am Drucker noch nicht erprobt. Voraussetzungen: Die Kraft der Kassette läuft über
   die Loadcell, und die Feder ist vorgespannt (nach Simulation ab etwa 70 g). Löst der Stift
   nicht aus, fährt der Drucker weiter, bis die Düse aufsetzt. Beim ersten Mal
   mit altem Stift testen und die Hand am Netzschalter lassen. Nach einem Abbruch während des
   Antastens den Drucker aus- und einschalten, sonst bleibt der Tastpunkt verschoben.
 - **Fest**: einmal mit dem Strichtest eingemessen, ohne zusätzlichen Halt.
+
+Wie tief jeder Stift drückt, lässt sich unter „Stifte“ im Bild „Andrucktiefe“ ziehen.
+Doppelklick setzt auf den Wert des Druckers zurück. Beim Antasten sind höchstens 2 mm möglich.
 
 ## Verwendete G-Code-Befehle
 

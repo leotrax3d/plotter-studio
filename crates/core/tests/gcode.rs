@@ -2,7 +2,8 @@
 
 use plotter_core::doc::{Pen, PenJob, Plan, Project};
 use plotter_core::gcode::check::{IssueKind, Report, Severity};
-use plotter_core::gcode::{Export, export, inspect, parse};
+use plotter_core::gcode::trace::PenZ;
+use plotter_core::gcode::{Export, export, export_rest, inspect, parse};
 use plotter_core::geom::{Polyline, Rect, pt};
 use plotter_core::profile::{HeightMode, Profile};
 
@@ -67,7 +68,14 @@ fn versatz_im_gcode() {
 
 #[test]
 fn kein_homing_nach_dem_ersten_hinweis() {
-    let e = run(&Profile::default(), &jobs());
+    // Ohne Antasten gar keins, mit Antasten nur die eine erlaubte Form
+    let touch = run(&Profile::default(), &jobs());
+    let rest = touch.gcode.split_once("M0 ").unwrap().1;
+    let mut found = rest
+        .lines()
+        .filter(|l| l.contains("G28") || l.contains("G29"));
+    assert!(found.all(|l| l == "G28 Z P"), "{rest}");
+    let e = run(&with_height(HeightMode::Manual), &jobs());
     let cmds = parse::parse(&e.gcode);
     let first = cmds.iter().position(|c| c.is('M', 0)).unwrap();
     let homing = |c: &parse::Command| c.is('G', 28) || c.is('G', 29);
@@ -182,14 +190,29 @@ fn manipulierte_vorlagen() {
         ("M0 Hallo", |k| matches!(k, K::PauseCount { .. })),
     ];
     for (code, expect) in cases {
-        let end = Profile::default().end_code;
-        let p = Profile {
-            end_code: format!("G1 Z60 F600\n{code}\n{end}"),
-            ..Profile::default()
-        };
-        let r = run(&p, &jobs()).report;
-        assert!(has(&r, expect), "{code}: {:?}", r.issues);
+        for height in [HeightMode::Manual, HeightMode::Touch] {
+            // Diese Höhen gelten nur, wenn Z ab der Düse zählt.
+            let low = ["Z0.5", "Z3 ", "Z5 "].iter().any(|z| code.contains(z));
+            if height == HeightMode::Touch && low {
+                continue;
+            }
+            let end = Profile::default().end_code;
+            let p = Profile {
+                end_code: format!("G1 Z60 F600\n{code}\n{end}"),
+                ..with_height(height)
+            };
+            let r = run(&p, &jobs()).report;
+            assert!(has(&r, expect), "{height:?} {code}: {:?}", r.issues);
+        }
     }
+    let touch_low = Profile {
+        end_code: format!("G1 Z-0.5 F600\nG1 Z60\n{}", Profile::default().end_code),
+        ..Profile::default()
+    };
+    assert!(has(&run(&touch_low, &jobs()).report, |k| matches!(
+        k,
+        K::TooLow { .. }
+    )));
     // Auch ganz am Ende, nach dem Abnehmen
     let p = Profile {
         end_code: format!("{}G28\n", Profile::default().end_code),
@@ -240,6 +263,7 @@ fn andruck() {
     let press = |press| {
         let p = Profile {
             contact_z: 8.0,
+            height: HeightMode::Manual,
             press,
             ..Profile::default()
         };
@@ -255,6 +279,7 @@ fn andruck() {
     // Z unter 1 mm
     let p = Profile {
         contact_z: 2.0,
+        height: HeightMode::Manual,
         press: 1.5,
         ..Profile::default()
     };
@@ -310,6 +335,43 @@ fn optimiert_und_zeitlich_abspielbar() {
         assert!(pen.dist(s.points[1]) < 0.01 && there.z <= p.z_up());
     }
     assert_eq!(e.trace.position(-1.0), None);
+}
+
+#[test]
+fn andruck_je_stift() {
+    for height in [HeightMode::Fixed, HeightMode::Manual, HeightMode::Touch] {
+        let p = with_height(height);
+        let mut j = jobs();
+        j[1].pen.press = Some(0.4);
+        let e = run(&p, &j);
+        assert_eq!(e.report.issues, vec![], "{}", e.gcode);
+        let shift = if height == HeightMode::Touch {
+            0.0
+        } else {
+            0.4
+        };
+        let z: Vec<f64> = e.trace.strokes.iter().map(|s| s.z).collect();
+        assert!((z[0] - (p.contact() - 1.0)).abs() < 1e-6);
+        assert!((z[3] - (p.contact() + shift - 0.4)).abs() < 1e-6);
+        // Bis zum angebotenen Höchstwert ist alles erlaubt, darüber nicht mehr.
+        let max = PenZ::new(&p, &j[1].pen).max_press(&p);
+        j[1].pen.press = Some(max);
+        assert_eq!(run(&p, &j).report.issues, vec![]);
+        for bad in [5.5, -0.5, f64::NAN] {
+            j[1].pen.press = Some(bad);
+            assert!(run(&p, &j).report.blocked(), "{height:?} {bad}");
+        }
+    }
+}
+
+#[test]
+fn antasten_ist_standard_bei_jeder_datei() {
+    let (p, j) = (Profile::default(), jobs());
+    let e = run(&p, &j);
+    // Einmal je eingesetzter Kassette, auch beim Fortsetzen
+    assert_eq!(e.gcode.matches("G28 Z P").count(), 2);
+    let rest = export_rest(&p, &e, 0.0, &Project::default().plan(), "").unwrap();
+    assert_eq!(rest.gcode.matches("G28 Z P").count(), 2);
 }
 
 #[test]

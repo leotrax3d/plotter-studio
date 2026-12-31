@@ -49,9 +49,9 @@ pub enum HeightMode {
     /// Einmal eingemessener Wert
     Fixed,
     /// Der Drucker fährt auf „Stift oben“, der Stift wird in der Kassette darauf eingestellt.
-    #[default]
     Manual,
     /// Der Stift tastet das Papier über die Loadcell an.
+    #[default]
     Touch,
 }
 
@@ -73,6 +73,9 @@ pub struct Profile {
     pub press: f64,
     /// „Stift oben“ liegt so weit über dem Kontaktpunkt
     pub lift: f64,
+    /// Eigener Name in der Datei: Unter „height“ steht in älteren Profilen noch der frühere
+    /// Standard ohne Antasten.
+    #[serde(rename = "height_mode")]
     pub height: HeightMode,
     /// „Stift oben“ über dem Papier, wenn die Höhe bei jedem Einsetzen neu entsteht
     pub gap: f64,

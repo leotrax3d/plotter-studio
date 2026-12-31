@@ -65,6 +65,7 @@ pub const GRID: &str = "Raster";
 pub const PENS: &str = "Stifte";
 pub const ADD_PEN: &str = "Stift hinzufügen";
 pub const LIGHT_FIRST: &str = "Hell vor dunkel";
+pub const DEPTH: &str = "Andrucktiefe";
 pub const Z_CORRECTION: &str = "Z-Korrektur";
 pub const SPLIT: &str = "Nach Stiften trennen";
 pub const FROM_PROJECT: &str = "Aus Projektdatei";
@@ -352,6 +353,11 @@ pub fn cal_heights(n: usize, first: f64, last: f64) -> String {
     )
 }
 
+/// Kurz unter einem Stift, die Einheit steht an der Skala
+pub fn depth(v: f64) -> String {
+    number(v, 2)
+}
+
 pub fn z(z: f64) -> String {
     format!("{} mm", number(z, 2))
 }
@@ -567,7 +573,7 @@ pub fn issue(k: &IssueKind) -> String {
         K::NozzleOutside { x, y } => format!("Die Düse würde ihren Bereich verlassen (X {}, Y {}). Verschiebe oder verkleinere das Objekt.", number(*x, 1), number(*y, 1)),
         K::PenOutside { x, y } => format!("Der Stift würde die Zeichenfläche verlassen (X {}, Y {}). Verschiebe oder verkleinere das Objekt.", number(*x, 1), number(*y, 1)),
         K::ZRange { z } => format!("Z {} liegt über dem größten Z des Druckers.", number(*z, 1)),
-        K::TooLow { z } => format!("Z {} liegt unter 1 mm. Die Düse käme dem Bett zu nahe. Prüfe Kontakthöhe und Z-Korrektur.", number(*z, 2)),
+        K::TooLow { z } => format!("Z {} ist zu tief, die Düse käme dem Bett zu nahe. Verringere den Andruck oder prüfe Kontakthöhe und Z-Korrektur.", number(*z, 2)),
         K::TooMuchPress { press, limit } => format!("Der Stift würde {} mm unter den Kontaktpunkt gedrückt. Ab {} mm ist Schluss.", number(*press, 1), number(*limit, 1)),
         K::HighPress { press } => format!("Der Stift wird {} mm unter den Kontaktpunkt gedrückt. Mehr als 3 mm belasten Feder und Papier.", number(*press, 1)),
         K::TravelPenDown => "Leerfahrt mit abgesenktem Stift. Erst muss Z hoch, dann X/Y.".into(),

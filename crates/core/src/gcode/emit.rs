@@ -207,10 +207,11 @@ fn header(
         let [r, gr, b] = job.pen.color;
         let _ = writeln!(
             g,
-            "; Farbe: {name} #{r:02x}{gr:02x}{b:02x}, Korrektur X{} Y{} Z{}",
+            "; Farbe: {name} #{r:02x}{gr:02x}{b:02x}, Korrektur X{} Y{} Z{}, Andruck {}",
             num(job.pen.offset.x),
             num(job.pen.offset.y),
-            num(job.pen.z_offset)
+            num(job.pen.z_offset),
+            num(PenZ::new(p, &job.pen).press())
         );
     }
     if let Some(s) = seconds {

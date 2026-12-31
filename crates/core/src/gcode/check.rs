@@ -226,6 +226,10 @@ fn check_settings(ctx: &CheckContext, r: &mut Report) {
     if numbers.iter().any(|v| !v.is_finite())
         || pens.into_iter().any(|o| !o.is_finite())
         || p.press < 0.0
+        || ctx
+            .pen_z
+            .iter()
+            .any(|z| z.press().is_nan() || z.press() < -1e-9)
         || area.width() <= 0.0
         || area.height() <= 0.0
     {
